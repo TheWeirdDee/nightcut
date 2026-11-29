@@ -829,7 +829,8 @@ export const createApi = (deps: ApiDeps) => {
           expiresAt,
         );
         setSessionCookie(res, token, config);
-        json(res, 200, { authenticated: true, csrfToken: csrf, expiresAt, ...sessionDto(db) });
+        // The UI keeps this response as its session, so it carries the mode too.
+        json(res, 200, { authenticated: true, csrfToken: csrf, expiresAt, providerMode: config.providerMode, ...sessionDto(db) });
         return true;
       }
 

@@ -69,6 +69,13 @@ test("malformed input is rejected without a server error", async () => {
   assert.equal((await harness.request("/api/v1/projects", { headers: { cookie: "other=%E0%A4%A" } })).status, 401);
 });
 
+test("the sign-in response and the session agree on the provider mode", async () => {
+  const signedIn = await harness.login();
+  const session = await harness.request("/api/v1/auth/session");
+  assert.equal(signedIn.data.providerMode, "live");
+  assert.equal(session.data.providerMode, signedIn.data.providerMode);
+});
+
 test("connector state reports observations, not configuration", async () => {
   const status = (await harness.request("/api/v1/status")).data;
   assert.equal(status.providerMode, "live");

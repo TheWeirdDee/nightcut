@@ -164,10 +164,12 @@ const main = async () => {
   }
 
   const scenes = await call(`/api/v1/jobs/${started.jobId}/scenes`);
+  const simulated = job?.providerMode === "simulated";
   for (const scene of scenes.scenes) {
-    log(`scene ${scene.scene_id}: ${scene.narration_state} · take ${scene.active_asset_id ?? "none"}`);
+    const state = simulated && scene.narration_state === "PASS" ? "SIMULATED MATCH" : scene.narration_state;
+    log(`scene ${scene.scene_id}: ${state} · take ${scene.active_asset_id ?? "none"}`);
     if (scene.expected_text) log(`  expected: ${scene.expected_text}`);
-    if (scene.heard_text) log(`  heard:    ${scene.heard_text}`);
+    if (scene.heard_text) log(`  ${simulated ? "simulated transcript:" : "heard:   "} ${scene.heard_text}`);
   }
 
   const findings = await call(`/api/v1/jobs/${started.jobId}/findings`);
