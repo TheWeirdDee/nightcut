@@ -1,0 +1,11 @@
+.env
+.env.*
+!.env.example
+IMPLEMENTATION_STATUS.md
+NEXT_TASK.md
+OWNER_ACTIONS.md
+.cloud-attachments/
+out/
+node_modules/
+.freebuff/
+data/

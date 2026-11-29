@@ -1,0 +1,39 @@
+SHELL := /usr/bin/env bash
+PORT ?= 8080
+BASE ?= http://127.0.0.1:$(PORT)
+
+.PHONY: help install typecheck test start worker smoke reset status
+
+help:
+	@echo "make install     install dependencies"
+	@echo "make typecheck   run tsc --noEmit"
+	@echo "make test        run the node test suite"
+	@echo "make start       serve the API and UI on 127.0.0.1:$(PORT)"
+	@echo "make worker      run the durable job worker"
+	@echo "make smoke       run one real production against $(BASE)"
+	@echo "make reset       stop nothing; delete ./data for a clean instance"
+	@echo "make status      print job and delivery counts from ./data"
+
+install:
+	npm install
+
+typecheck:
+	npx tsc --noEmit -p tsconfig.json
+
+test:
+	node --test apps/server/test/*.test.ts
+
+start:
+	node --env-file=.env apps/server/src/server.ts
+
+worker:
+	node --env-file=.env apps/server/src/worker.ts
+
+smoke:
+	node --env-file=.env scripts/smoke.mjs --base $(BASE) --timeout 10 --fix
+
+reset:
+	rm -rf ./data
+
+status:
+	node --env-file=.env -e "import('node:sqlite').then(({DatabaseSync})=>{const db=new DatabaseSync('data/db/nightcut.sqlite',{readOnly:true});for(const t of ['jobs','deliveries','attempts']) console.log(t, db.prepare('SELECT COUNT(*) n FROM '+t).get().n)})"

@@ -1,0 +1,144 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://nightcut.local/schemas/project-manifest.v1.schema.json",
+  "title": "Nightcut project manifest v1",
+  "description": "Immutable, hashable description of an approved Remotion production. Frame positions are zero-based; startFrame is inclusive, endFrame is exclusive. Every object rejects unknown properties per PRD 8.1.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "name",
+    "registeredSourceId",
+    "compositionId",
+    "fps",
+    "width",
+    "height",
+    "durationFrames",
+    "language",
+    "assets",
+    "scenes"
+  ],
+  "properties": {
+    "schemaVersion": { "const": 1 },
+    "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+    "registeredSourceId": { "$ref": "#/$defs/id" },
+    "compositionId": { "type": "string", "minLength": 1, "maxLength": 120 },
+    "fps": { "enum": [24, 25, 30, 60] },
+    "width": { "enum": [1280, 1920, 720, 1080] },
+    "height": { "enum": [720, 1080, 1280, 1920] },
+    "durationFrames": { "type": "integer", "minimum": 1 },
+    "language": { "const": "en" },
+    "baseProps": { "type": "object" },
+    "assets": {
+      "type": "array",
+      "minItems": 0,
+      "maxItems": 200,
+      "items": { "$ref": "#/$defs/asset" }
+    },
+    "scenes": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 100,
+      "items": { "$ref": "#/$defs/scene" }
+    }
+  },
+  "$defs": {
+    "id": {
+      "type": "string",
+      "pattern": "^[a-zA-Z0-9_-]{1,64}$",
+      "description": "Opaque identifier; also used for binding keys."
+    },
+    "sha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+    "relativePath": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 255,
+      "pattern": "^(?!/)(?!.*\\.\\.)(?!.*\\\\)(?!.*[\\u0000-\\u001f])[A-Za-z0-9._/-]+$",
+      "description": "Normalized relative POSIX path. No absolute paths, parent traversal, backslashes or control characters."
+    },
+    "frameRange": {
+      "type": "array",
+      "items": { "type": "integer", "minimum": 0 },
+      "minItems": 2,
+      "maxItems": 2,
+      "description": "Global frame coordinates: [startInclusive, endExclusive]."
+    },
+    "asset": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "path", "kind", "sha256", "bytes"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "path": { "$ref": "#/$defs/relativePath" },
+        "kind": {
+          "enum": ["video", "image", "audio", "narration", "font", "subtitle"]
+        },
+        "sha256": { "$ref": "#/$defs/sha256" },
+        "bytes": { "type": "integer", "minimum": 1, "maximum": 1073741824 }
+      }
+    },
+    "narration": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "expectedText",
+        "expectedSpeechRanges",
+        "activeAssetId",
+        "approvedAssetIds",
+        "bindingKey"
+      ],
+      "properties": {
+        "expectedText": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "expectedSpeechRanges": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/frameRange" }
+        },
+        "activeAssetId": { "$ref": "#/$defs/id" },
+        "approvedAssetIds": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 3,
+          "items": { "$ref": "#/$defs/id" }
+        },
+        "bindingKey": { "$ref": "#/$defs/id" }
+      }
+    },
+    "scene": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "label", "body", "startFrame", "endFrame", "dependencyAssetIds"],
+      "properties": {
+        "id": { "$ref": "#/$defs/id" },
+        "label": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "body": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 400,
+          "description": "On-screen scene copy. Required so the adapter never invents display text."
+        },
+        "startFrame": { "type": "integer", "minimum": 0 },
+        "endFrame": { "type": "integer", "minimum": 1 },
+        "dependencyAssetIds": {
+          "type": "array",
+          "maxItems": 200,
+          "items": { "$ref": "#/$defs/id" }
+        },
+        "dependsOnSceneIds": {
+          "type": "array",
+          "maxItems": 100,
+          "items": { "$ref": "#/$defs/id" }
+        },
+        "narration": { "oneOf": [{ "$ref": "#/$defs/narration" }, { "type": "null" }] },
+        "intentionalBlackRanges": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/frameRange" }
+        },
+        "intentionalSilenceRanges": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/frameRange" }
+        }
+      }
+    }
+  }
+}

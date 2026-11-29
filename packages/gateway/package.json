@@ -1,0 +1,10 @@
+{
+  "name": "@nightcut/gateway",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Sprites gateway clients for Ollama and AssemblyAI. No provider tokens, no invented routes.",
+  "scripts": {
+    "check": "node scripts/check-connectors.mjs"
+  }
+}
