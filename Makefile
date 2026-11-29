@@ -6,7 +6,7 @@ BASE ?= http://127.0.0.1:$(PORT)
 
 help:
 	@echo "make install     install dependencies"
-	@echo "make typecheck   run tsc --noEmit"
+	@echo "make typecheck   type check the server and the renderer"
 	@echo "make test        run the node test suite"
 	@echo "make start       serve the API and UI on 127.0.0.1:$(PORT)"
 	@echo "make worker      run the durable job worker"
@@ -18,7 +18,7 @@ install:
 	npm install
 
 typecheck:
-	npx tsc --noEmit -p tsconfig.json
+	npm run typecheck
 
 test:
 	node --test apps/server/test/*.test.ts

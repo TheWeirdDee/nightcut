@@ -20,7 +20,8 @@ process runs the durable job worker.
 - Real AssemblyAI transcription over either the Sprites connector gateway or a direct
   transport with the owner key.
 - Deterministic narration comparison: normalisation, compound-word merging (`Night Cut` →
-  `Nightcut`) and token-level Levenshtein WER.
+  `Nightcut`) and token-level alignment. A pass needs an exact normalised match; a difference the
+  provider itself doubts is `UNCERTAIN` and needs the owner.
 - Ollama-backed repair decisions with strict JSON validation and an allowlist; model failure
   (HTTP 402 today) is surfaced as `MODEL_UNAVAILABLE`, never disguised as a decision.
 - One FFmpeg assembly (concat filter, single H.264 encode, single AAC encode) that produces
@@ -33,30 +34,49 @@ process runs the durable job worker.
 ## Requirements
 
 - Node.js 24 (the Sprite ships it at `/.sprite/bin/node`).
-- `ffmpeg` and `ffprobe` on `PATH`.
+- `ffmpeg` and `ffprobe` on `PATH`, with `libx264` and `libmp3lame`.
+- About 600 MB of disk for the renderer packages and the headless Chrome that the first render
+  downloads.
 - A Sprite with a public URL and the `assemblyai` connector or a direct AssemblyAI key.
 
 ## Configuration
 
-Copy `.env.example` to `.env` and fill it in. `.env` is gitignored and must stay that way.
+Copy `.env.example` to `.env` and fill it in. `.env` is gitignored and must stay that way. The web
+and worker processes read it from the app root; variables already set in the environment win.
 
 | Variable | Purpose |
 | --- | --- |
-| `NIGHTCUT_OWNER_LOGIN` / `NIGHTCUT_OWNER_PASSWORD` | The single owner credential. Both are required. |
+| `NIGHTCUT_OWNER_LOGIN` / `NIGHTCUT_OWNER_PASSWORD` | The single owner credential, written once into an empty database. Changing it later has no effect. |
 | `ASSEMBLYAI_API_KEY` | Direct AssemblyAI transport, used when no connector is authorised. |
 | `NIGHTCUT_PUBLIC_ORIGIN` | Origin used for CSRF and absolute links. |
-| `PORT` | Loopback port the app listens on (the Sprite proxies `/` to it). |
-| `NIGHTCUT_WORKER_ENABLED` | Set to `0` to serve the API without claiming jobs. |
+| `NIGHTCUT_PROVIDER_MODE` | `live` (default) or `simulated`. See below. |
+| `NIGHTCUT_PORT` | Loopback port the app listens on (the Sprite proxies `/` to it). |
+| `NIGHTCUT_WORKER_ENABLED` | Set to `0` to keep the worker idle while the API keeps serving. |
+
+## Provider modes
+
+**`live`** transcribes real rendered audio with AssemblyAI and asks the Ollama connector for repair
+decisions.
+
+**`simulated`** exists to show the workflow without paid services. It calls neither provider. The
+"transcript" comes from [simulated-transcripts.json](examples/sample-project/simulated-transcripts.json),
+which records the lines each bundled sample take was scripted to say, so **narration is not
+verified**. Rendering, media checks, assembly, review, delivery and downloads are real. The mode is
+frozen into each brief; the screens, delivery manifest, report and captions say so; a narration
+result is `SIMULATED`, never `PASS`. It works only with the bundled sample takes.
 
 ## Commands
 
 ```bash
-npm install                 # dependencies
-npm run typecheck           # tsc --noEmit
-npm test                    # node --test apps/server/test
+npm ci                      # server and renderer dependencies (npm workspace)
+npm run typecheck           # server and renderer
+npm test                    # API and pipeline tests; media ones are skipped without ffmpeg
 npm start                   # API + UI on 127.0.0.1:8080
 npm run worker              # durable job worker
 make smoke                  # real end-to-end production against a running server
+node --env-file=.env scripts/acceptance-controls.mjs --mode controls  # pause/resume/cancel
+node --env-file=.env scripts/acceptance-controls.mjs --mode budget    # render cap stops the job
+node --env-file=.env scripts/acceptance-controls.mjs --mode profile   # brief survives a worker restart
 ```
 
 `make` targets wrap the same commands; `make help` lists them.
@@ -65,26 +85,39 @@ make smoke                  # real end-to-end production against a running serve
 
 ```bash
 sprite exec -o <org> -s <sprite> -- bash -lc 'mkdir -p /home/sprite/nightcut'
-tar -czf /tmp/app.tgz apps packages renderer scripts examples package.json tsconfig.json .env
+tar -czf /tmp/app.tgz --exclude=node_modules apps packages renderer scripts examples \
+  package.json package-lock.json tsconfig.json .env
 cat /tmp/app.tgz | sprite exec -o <org> -s <sprite> --stdin -- \
   bash -c 'cd /home/sprite/nightcut && tar -xzf - && chmod 600 .env'
-sprite exec -o <org> -s <sprite> -- bash -lc 'cd /home/sprite/nightcut && npm ci --omit=dev'
+# A deployment made before the npm workspace has its own renderer/node_modules; remove it.
+sprite exec -o <org> -s <sprite> -- bash -lc \
+  'cd /home/sprite/nightcut && rm -rf renderer/node_modules && npm ci --omit=dev'
 sprite-env services create nightcut-web  --cmd /.sprite/bin/node --args apps/server/src/server.ts --dir /home/sprite/nightcut --http-port 8080
 sprite-env services create nightcut-worker --cmd /.sprite/bin/node --args apps/server/src/worker.ts --dir /home/sprite/nightcut
 sprite-env services start nightcut-web
 sprite-env services start nightcut-worker
 ```
 
-`/api/v1/health/ready` reports `worker: true` once a worker heartbeat is fresh.
+`/api/v1/health/ready` reports `worker: true` while the worker heartbeat is under 30 seconds old.
+When updating an existing Sprite, restart both services instead of creating them again.
+
+While it owns a job the worker holds a Sprite active task through `/.sprite/api.sock`, so the host
+is not suspended mid-render. Look for `hold_status` in the worker log: this path has been tested
+against a stand-in transport, not yet on a Sprite.
 
 ## Honest limitations
 
-- The Ollama account behind the Sprite connector has no credits, so every `/api/chat` call
-  returns HTTP 402. Model-selected repair cannot be demonstrated live; the owner review path
-  and its fixtures are the working path. See `OWNER_ACTIONS.md`.
-- AssemblyAI is reachable only through the direct transport; the connector is not visible in
-  the Sprites dashboard for this account.
-- Backups are `LOCAL_ONLY` because no object-storage credentials exist.
+- The Ollama account behind the Sprite connector has no usage credits, and Ollama bills every cloud
+  model request, so `/api/chat` returned HTTP 402. Listing models through the connector works.
+  Model-selected repair has not been demonstrated live; the owner review path is the working path.
+- No AssemblyAI connector is authorized for the Sprite. Live mode can fall back to a direct owner
+  key, which is not a Sprites connector.
+- Backups are `LOCAL_ONLY` because no object-storage credentials exist, and there is no restore
+  command.
+- Only the bundled reviewed project can be imported: same composition, frame rate and size, using its
+  bundled takes. There is no asset upload.
+- Files are not expired on a schedule; delete finished productions from their page.
+- The creator profile is recorded in each brief, but only its glossary changes verification.
 - There is no separate public demo Sprite, so the demo screens describe the contract rather
   than serving a second environment.
 
@@ -93,7 +126,7 @@ sprite-env services start nightcut-worker
 ```
 apps/server/src      API, worker, pipeline, media, alignment, narration, connectors
 apps/server/public   single-page production UI
-apps/server/test     unit, HTTP and fixture tests
+apps/server/test     unit, HTTP and pipeline tests (providers and renderer are test doubles)
 packages/gateway     Sprite connector + AssemblyAI/Ollama clients
 renderer             reviewed Remotion adapter and composition
 examples             sample project and approved narration

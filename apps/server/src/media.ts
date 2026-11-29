@@ -1,5 +1,5 @@
 import { spawn } from "node:child_process";
-import { readFile, rename, stat, writeFile } from "node:fs/promises";
+import { readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { join, dirname } from "node:path";
 import { mkdir } from "node:fs/promises";
@@ -141,6 +141,61 @@ export const probeMedia = async (file: string, config: MediaConfig): Promise<Med
   };
 };
 
+/**
+ * A chunk that covers no narration range has no audio stream at all. Silence is
+ * the correct audio there, and every assembled input needs an audio stream, so
+ * add one without touching the rendered video frames.
+ * Returns true when a track was added.
+ */
+export const ensureAudioTrack = async (
+  file: string,
+  durationSeconds: number,
+  config: MediaConfig,
+): Promise<boolean> => {
+  const probe = await probeMedia(file, config);
+  if (probe.audio !== null) return false;
+  const temporary = `${file}.silent-audio.mp4`;
+  const result = await runProcess(
+    config.ffmpeg,
+    [
+      "-y",
+      "-hide_banner",
+      "-loglevel",
+      "error",
+      "-i",
+      file,
+      "-f",
+      "lavfi",
+      "-i",
+      "anullsrc=channel_layout=stereo:sample_rate=48000",
+      "-map",
+      "0:v:0",
+      "-map",
+      "1:a:0",
+      "-c:v",
+      "copy",
+      "-c:a",
+      "aac",
+      "-b:a",
+      "128k",
+      "-ar",
+      "48000",
+      "-t",
+      durationSeconds.toFixed(6),
+      "-movflags",
+      "+faststart",
+      temporary,
+    ],
+    { timeoutMs: 120_000 },
+  );
+  if (result.code !== 0) {
+    await rm(temporary, { force: true });
+    throw new Error(`Adding a silent audio track failed (exit ${String(result.code)}): ${result.stderr.slice(0, 800)}`);
+  }
+  await rename(temporary, file);
+  return true;
+};
+
 export type DecodeResult = { ok: boolean; errors: string[]; elapsedMs: number };
 
 /** Full decode of every stream; any decoder error fails the check. */
@@ -157,12 +212,22 @@ export const decodeCheck = async (file: string, config: MediaConfig): Promise<De
   return { ok: result.code === 0 && errors.length === 0, errors: errors.slice(0, 20), elapsedMs: result.elapsedMs };
 };
 
-/** 16 kHz mono PCM, the shape speech providers accept, capped well under 7.5 MB. */
+/** Upload ceiling for speech audio, a margin under the gateway's 8 MB limit. */
+export const MAX_SPEECH_BYTES = 7_500_000;
+
+export type SpeechAudio = { path: string; contentType: string; bytes: number; sha256: string };
+
+/**
+ * 16 kHz mono PCM, the shape speech providers accept. PCM is 32 KB/s, so audio
+ * longer than about 3.9 minutes would exceed the upload cap; it is re-encoded as
+ * 48 kb/s MP3 (about 20 minutes under the cap).
+ */
 export const extractSpeechAudio = async (
   source: string,
   destination: string,
   config: MediaConfig,
-): Promise<{ bytes: number; sha256: string }> => {
+  maxBytes: number = MAX_SPEECH_BYTES,
+): Promise<SpeechAudio> => {
   await mkdir(dirname(destination), { recursive: true });
   const result = await runProcess(
     config.ffmpeg,
@@ -172,8 +237,46 @@ export const extractSpeechAudio = async (
   if (result.code !== 0) {
     throw new Error(`Audio extraction failed (exit ${String(result.code)}): ${result.stderr.slice(0, 800)}`);
   }
-  const bytes = await readFile(destination);
-  return { bytes: bytes.byteLength, sha256: createHash("sha256").update(bytes).digest("hex") };
+  let path = destination;
+  let contentType = "audio/wav";
+  let bytes = await readFile(destination);
+  if (bytes.byteLength > maxBytes) {
+    path = `${destination}.mp3`;
+    contentType = "audio/mpeg";
+    const compressed = await runProcess(
+      config.ffmpeg,
+      ["-v", "error", "-y", "-i", destination, "-c:a", "libmp3lame", "-b:a", "48k", path],
+      { timeoutMs: 10 * 60_000 },
+    );
+    if (compressed.code !== 0) {
+      throw new Error(`Audio compression failed (exit ${String(compressed.code)}): ${compressed.stderr.slice(0, 800)}`);
+    }
+    bytes = await readFile(path);
+  }
+  return { path, contentType, bytes: bytes.byteLength, sha256: createHash("sha256").update(bytes).digest("hex") };
+};
+
+/** Bytes used by every regular file below `directory`. Missing entries count as zero. */
+export const directoryBytes = async (directory: string): Promise<number> => {
+  let entries;
+  try {
+    entries = await readdir(directory, { withFileTypes: true });
+  } catch {
+    return 0;
+  }
+  let total = 0;
+  for (const entry of entries) {
+    const path = join(directory, entry.name);
+    if (entry.isDirectory()) total += await directoryBytes(path);
+    else if (entry.isFile()) {
+      try {
+        total += (await stat(path)).size;
+      } catch {
+        /* removed while walking */
+      }
+    }
+  }
+  return total;
 };
 
 export type DetectResult = {
@@ -191,7 +294,11 @@ const toMs = (seconds: number): number => Math.round(seconds * 1000);
  * raw thresholds and intervals are stored with the finding so a reader can tell
  * a declared pause from an unexpected one.
  */
-export const detectMediaEvents = async (file: string, config: MediaConfig): Promise<DetectResult> => {
+export const detectMediaEvents = async (
+  file: string,
+  config: MediaConfig,
+  durationSeconds: number | null = null,
+): Promise<DetectResult> => {
   const [silenceRun, blackRun, freezeRun, loudnessRun] = await Promise.all([
     runProcess(
       config.ffmpeg,
@@ -210,7 +317,9 @@ export const detectMediaEvents = async (file: string, config: MediaConfig): Prom
     ),
     runProcess(
       config.ffmpeg,
-      ["-hide_banner", "-nostats", "-i", file, "-map", "0:a:0?", "-af", "ebur128", "-f", "null", "-"],
+      // peak=true is required for a true-peak figure; per-frame logging is moved
+      // below the default level so long exports keep their summary.
+      ["-hide_banner", "-nostats", "-i", file, "-map", "0:a:0?", "-af", "ebur128=peak=true:framelog=verbose", "-f", "null", "-"],
       { timeoutMs: 15 * 60_000 },
     ),
   ]);
@@ -227,6 +336,8 @@ export const detectMediaEvents = async (file: string, config: MediaConfig): Prom
         open = null;
       }
     }
+    // An interval still open at end of stream lasts to the end of the file.
+    if (open !== null && durationSeconds !== null) found.push({ startMs: open, endMs: toMs(durationSeconds) });
     return found;
   };
 
@@ -328,6 +439,10 @@ export class BlobStore {
       await rename(partial, target);
     }
     return { sha256: hash, bytes: bytes.byteLength, path: target };
+  }
+
+  async remove(hash: string): Promise<void> {
+    await rm(this.pathFor(hash), { force: true });
   }
 
   async putText(hash: string, text: string): Promise<{ sha256: string; bytes: number; path: string }> {

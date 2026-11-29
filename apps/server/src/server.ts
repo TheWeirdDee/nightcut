@@ -1,7 +1,7 @@
 import { createServer } from "node:http";
 import { readFile, stat } from "node:fs/promises";
 import { extname, join, normalize, resolve } from "node:path";
-import { directories, ensureDirectories, loadConfig } from "./config.ts";
+import { directories, ensureDirectories, loadConfig, loadEnvFile } from "./config.ts";
 import { openDb } from "./db.ts";
 import { BlobStore } from "./media.ts";
 import { resolveConnectors, type ConnectorSet } from "./connectors.ts";
@@ -14,6 +14,7 @@ import { NightcutError } from "./errors.ts";
  * process; there is no second web server to misconfigure.
  */
 
+loadEnvFile();
 const config = loadConfig();
 ensureDirectories(config.dataDir);
 const db = openDb(config.dataDir);
@@ -79,7 +80,14 @@ const api = createApi({
 });
 
 const serveStatic = async (pathname: string, res: import("node:http").ServerResponse): Promise<void> => {
-  const relative = normalize(decodeURIComponent(pathname)).replace(/^([/\\])+/, "");
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(pathname);
+  } catch {
+    res.writeHead(400).end("bad path");
+    return;
+  }
+  const relative = normalize(decoded).replace(/^([/\\])+/, "");
   if (relative.includes("..")) {
     res.writeHead(400).end("bad path");
     return;
@@ -117,9 +125,12 @@ const server = createServer((req, res) => {
       await serveStatic(url.pathname, res);
     } catch (error) {
       if (!res.headersSent) {
-        const status = error instanceof NightcutError ? error.status : 500;
-        res.writeHead(status, { "content-type": "application/json; charset=utf-8" });
-        res.end(JSON.stringify({ error: { code: "INTERNAL", message: error instanceof Error ? error.message : "failed" } }));
+        const known = error instanceof NightcutError ? error : null;
+        if (!known) {
+          process.stderr.write(`${JSON.stringify({ ts: new Date().toISOString(), level: "error", component: "web", detail: error instanceof Error ? error.stack : String(error) })}\n`);
+        }
+        res.writeHead(known?.status ?? 500, { "content-type": "application/json; charset=utf-8" });
+        res.end(JSON.stringify({ error: { code: known?.code ?? "INTERNAL", message: known?.message ?? "Something went wrong. Try again." } }));
       } else {
         res.end();
       }
@@ -151,4 +162,6 @@ server.listen(config.port, "127.0.0.1", () => {
 
 process.on("SIGTERM", () => {
   server.close(() => process.exit(0));
+  // Event streams never end on their own and would hold the process open.
+  server.closeAllConnections();
 });

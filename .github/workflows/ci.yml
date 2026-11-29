@@ -15,5 +15,5 @@ jobs:
           cache: npm
       - run: sudo apt-get update && sudo apt-get install -y ffmpeg
       - run: npm ci
-      - run: npx tsc --noEmit -p tsconfig.json
-      - run: node --test apps/server/test/*.test.ts
+      - run: npm run typecheck
+      - run: npm test

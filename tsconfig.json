@@ -12,7 +12,8 @@
     "noImplicitOverride": true,
     "skipLibCheck": true,
     "types": ["node"],
-    "verbatimModuleSyntax": false
+    "verbatimModuleSyntax": false,
+    "jsx": "react-jsx"
   },
-  "include": ["apps/server/src/**/*.ts", "apps/server/test/**/*.ts", "packages/gateway/src/**/*.ts"]
+  "include": ["apps/server/src/**/*.ts", "apps/server/test/**/*.ts", "packages/gateway/src/**/*.ts", "renderer/src/assets.d.ts"]
 }

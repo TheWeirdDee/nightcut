@@ -1,4 +1,4 @@
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, rm, statfs, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 /**
  * The plan shape the reviewed adapter consumes. Declared here so the worker does
@@ -20,25 +20,28 @@ type PropPlan = {
   declaredAssetIds: string[];
 };
 import { appendEvent, immediate, newId, nowIso, sha256, type Db } from "./db.ts";
-import { ADAPTER_VERSION, chunkCacheKey, planChunks } from "./cache.ts";
-import { compareNarration, diffForDisplay, type HeardWord, type NarrationComparison } from "./align.ts";
+import { ADAPTER_VERSION, REMOTION_VERSION, chunkCacheKey, planChunks, rendererDigest } from "./cache.ts";
+import { compareNarration, diffForDisplay, normalizeForComparison, type NarrationComparison } from "./align.ts";
 import { directories, type NightcutConfig } from "./config.ts";
-import { NightcutError, classifyProviderFailure, describeGatewayError } from "./errors.ts";
+import { NightcutError, classifyProviderFailure, describeGatewayError, redact } from "./errors.ts";
 import {
   BlobStore,
   assembleChunks,
   decodeCheck,
   detectMediaEvents,
+  directoryBytes,
+  ensureAudioTrack,
   extractSpeechAudio,
   probeMedia,
   runProcess,
 } from "./media.ts";
-import { transcribeAudioFile, type TranscriptionResult } from "./narration.ts";
+import { deleteTranscriptQuietly, transcribeAudioFile, type TranscriptionResult } from "./narration.ts";
 import { buildSrt, buildVtt, renderReportHtml, type ReportCheck, type ReportScene, type VerificationReport } from "./report.ts";
 import { DETERMINISTIC_CLASSIFICATIONS, renderRange } from "./runner.ts";
 import { describeAction, proposeRepair, type DecisionContext, type RepairAction, type RepairEvidence } from "./repair.ts";
 import type { ConnectorSet } from "./connectors.ts";
-import type { ProjectManifest } from "./manifest.ts";
+import { SIMULATED_MODEL, SIMULATED_NOTICE, simulatedTranscript, type ProviderMode, type SimulatedSegment } from "./simulated.ts";
+import type { ManifestScene, ProjectManifest } from "./manifest.ts";
 
 /**
  * The production state machine (PRD 9).
@@ -138,7 +141,7 @@ const setState = (
       `UPDATE jobs SET state = ?, phase = ?, failure_code = COALESCE(?, failure_code),
          failure_message = COALESCE(?, failure_message), updated_at = ?, row_version = row_version + 1,
          terminal_at = ?
-       WHERE id = ? AND lease_epoch = ? AND worker_id = ?`,
+       WHERE id = ? AND lease_epoch = ? AND worker_id = ? AND state != 'CANCELLED'`,
     )
     .run(
       state,
@@ -161,6 +164,126 @@ const setState = (
   });
   deps.log("job.state", { jobId: lease.jobId, state, phase: options.phase ?? null });
 };
+
+/** A transaction that commits only while this worker still holds the lease. */
+const fenced = <T>(db: Db, lease: Lease, fn: () => T): T =>
+  immediate(db, () => {
+    assertLease(db, lease);
+    return fn();
+  });
+
+type BriefPolicy = {
+  providerMode: ProviderMode;
+  allowApprovedTakeSwap: boolean;
+  maxAttemptsPerChunk: number;
+  maxRepairCycles: number;
+  renderSecondsLimit: number;
+  glossary: string[];
+  model: string;
+  sttModels: string[];
+};
+
+/** What the owner approved: frozen in the brief, with configuration as fallback. */
+const briefPolicy = (db: Db, config: NightcutConfig, jobId: string): BriefPolicy => {
+  const row = db
+    .prepare("SELECT b.json FROM briefs b JOIN jobs j ON j.brief_id = b.id WHERE j.id = ?")
+    .get(jobId) as { json: string } | undefined;
+  const brief = (row ? JSON.parse(row.json) : {}) as {
+    providerMode?: string;
+    model?: string;
+    sttModels?: string[];
+    creatorProfile?: { glossary?: unknown };
+    policy?: Record<string, unknown>;
+  };
+  const policy = brief.policy ?? {};
+  const positive = (value: unknown, fallback: number): number =>
+    typeof value === "number" && Number.isFinite(value) && value > 0 ? value : fallback;
+  const glossary = brief.creatorProfile?.glossary;
+  return {
+    providerMode: brief.providerMode === "simulated" ? "simulated" : "live",
+    allowApprovedTakeSwap: policy.allowApprovedTakeSwap === true,
+    maxAttemptsPerChunk: positive(policy.maxAttemptsPerChunk, config.limits.maxAttemptsPerChunk),
+    maxRepairCycles: positive(policy.maxRepairCycles, config.limits.maxRepairCycles),
+    renderSecondsLimit: positive(policy.maxRenderMinutes, config.limits.maxJobMinutes) * 60,
+    glossary: Array.isArray(glossary) ? glossary.filter((term): term is string => typeof term === "string") : [],
+    model: brief.model ?? config.model,
+    sttModels: brief.sttModels?.length ? brief.sttModels : config.sttModels,
+  };
+};
+
+const modelCallCount = (db: Db, jobId: string): number =>
+  (db.prepare("SELECT COUNT(*) AS n FROM decisions WHERE job_id = ? AND actor = 'MODEL'").get(jobId) as { n: number }).n;
+
+const PAYMENT_RETRY_MS = 60 * 60_000;
+
+/**
+ * When the model last refused for lack of payment, within the last hour. Asking
+ * again cannot succeed until the account changes, so it is not asked.
+ */
+const modelPaymentRefusedAt = (db: Db): string | null =>
+  (
+    db
+      .prepare(
+        `SELECT created_at FROM decisions WHERE actor = 'MODEL' AND json_extract(evidence_json, '$.status') = 402
+         AND created_at > ? ORDER BY created_at DESC LIMIT 1`,
+      )
+      .get(new Date(Date.now() - PAYMENT_RETRY_MS).toISOString()) as { created_at: string } | undefined
+  )?.created_at ?? null;
+
+/** The timeline of one scene's take, or of every take for the final mix. */
+const simulatedSegments = (db: Db, jobId: string, sceneRowId: string | null): SimulatedSegment[] => {
+  const { manifest } = manifestOf(db, jobId);
+  const hashes = new Map(manifest.assets.map((asset) => [asset.id, asset.sha256]));
+  return sceneRows(db, jobId)
+    .filter((scene) => scene.active_asset_id !== null && (sceneRowId === null || scene.id === sceneRowId))
+    .map((scene) => ({
+      assetId: scene.active_asset_id!,
+      assetSha256: hashes.get(scene.active_asset_id!) ?? "",
+      startMs: sceneRowId === null ? Math.round((scene.start_frame / manifest.fps) * 1000) : 0,
+      durationMs: Math.round(((scene.end_frame - scene.start_frame) / manifest.fps) * 1000),
+    }));
+};
+
+const MIN_FREE_BYTES = 512 * 1024 ** 2;
+
+/** A reason to stop before writing more media, or null when there is room. */
+const diskProblem = async (config: NightcutConfig): Promise<string | null> => {
+  const used = await directoryBytes(config.dataDir);
+  if (config.limits.maxDiskBytes > 0 && used >= config.limits.maxDiskBytes) {
+    return `Nightcut data uses ${used} bytes, at or above the ${config.limits.maxDiskBytes} byte limit.`;
+  }
+  const volume = await statfs(config.dataDir);
+  const free = volume.bavail * volume.bsize;
+  return free < MIN_FREE_BYTES ? `Only ${free} bytes are free on the data volume.` : null;
+};
+
+const stopForDisk = (deps: JobDeps, lease: Lease, message: string): void => {
+  setState(deps, lease, "NEEDS_INPUT", { phase: "disk_low", failureCode: "DISK_LOW", failureMessage: message });
+};
+
+const registerBlob = (db: Db, blob: { sha256: string; bytes: number }, mediaType: string): void => {
+  db.prepare(
+    "INSERT OR IGNORE INTO blobs (id, workspace_id, sha256, bytes, relative_path, media_type, created_at, last_verified_at) VALUES (?,?,?,?,?,?,?,?)",
+  ).run(newId("blb"), "ws_owner", blob.sha256, blob.bytes, `sha256/${blob.sha256.slice(0, 2)}/${blob.sha256}`, mediaType, now(), now());
+};
+
+/** Findings about output that no longer exists, or that has since been re-checked. */
+const supersedeFindings = (db: Db, jobId: string, sceneRowId: string | null = null): void => {
+  db.prepare(
+    `UPDATE findings SET status = 'SUPERSEDED' WHERE job_id = ? AND status = 'OPEN'${sceneRowId === null ? "" : " AND scene_id = ?"}`,
+  ).run(...(sceneRowId === null ? [jobId] : [jobId, sceneRowId]));
+};
+
+/** True when the owner listened to this exact take and resolved an uncertain transcript. */
+const ownerConfirmed = (db: Db, jobId: string, sceneRowId: string, assetId: string | null): boolean =>
+  (
+    db
+      .prepare("SELECT evidence_json FROM decisions WHERE job_id = ? AND actor = 'OWNER' AND action = 'CONFIRM_ASR' AND outcome = 'EXECUTED'")
+      .all(jobId) as { evidence_json: string }[]
+  ).some((row) => {
+    const evidence = JSON.parse(row.evidence_json) as { sceneRowId?: string; assetId?: string | null };
+    return evidence.sceneRowId === sceneRowId && evidence.assetId === assetId;
+  });
 
 const controlRequested = (db: Db, jobId: string): string | null => {
   const row = db.prepare("SELECT desired_control FROM jobs WHERE id = ?").get(jobId) as
@@ -237,7 +360,7 @@ const recordCheck = (
     artifactSha256: string | null;
     generation: number;
     type: string;
-    status: ReportCheck["status"];
+    status: "PASS" | "WARN" | "FAIL" | "UNCERTAIN";
     config: unknown;
     result: unknown;
     elapsedMs?: number | null;
@@ -322,15 +445,45 @@ const recordFinding = (
   return id;
 };
 
+/**
+ * The one definition of a chunk's cache identity. Planning and take swaps both
+ * use it, so a repaired scene keys the same way as a freshly planned one.
+ */
+const cacheKeyFor = (
+  config: NightcutConfig,
+  manifest: ProjectManifest,
+  manifestHash: string,
+  scene: ManifestScene,
+  range: { startFrame: number; endFrame: number },
+  activeAssetId: string | null,
+): string => {
+  const assetHashById = new Map(manifest.assets.map((asset) => [asset.id, asset.sha256]));
+  const dependencies = [
+    scene,
+    ...(scene.dependsOnSceneIds ?? []).flatMap((id) => manifest.scenes.filter((entry) => entry.id === id)),
+  ].flatMap((entry) => entry.dependencyAssetIds.map((id) => `${id}:${assetHashById.get(id) ?? "missing"}`));
+  return chunkCacheKey({
+    rendererDigest: rendererDigest(config.rendererDir),
+    sourceDigest: manifestHash,
+    compositionId: manifest.compositionId,
+    startFrame: range.startFrame,
+    endFrame: range.endFrame,
+    baseProps: manifest.baseProps ?? { title: manifest.name },
+    activeAssetId,
+    dependencyDigest: sha256(dependencies.join("|")),
+    fps: manifest.fps,
+    width: manifest.width,
+    height: manifest.height,
+  });
+};
+
 /** Creates the scene and chunk plan. Idempotent: a re-run never duplicates rows. */
 const planJob = (deps: JobDeps, lease: Lease): void => {
-  const { db } = deps;
+  const { db, config } = deps;
   const job = assertLease(db, lease);
   const { manifest, manifestHash } = manifestOf(db, job.id);
-  const assetHashById = new Map(manifest.assets.map((asset) => [asset.id, asset.sha256]));
-  const scenesById = new Map(manifest.scenes.map((scene) => [scene.id, scene]));
 
-  immediate(db, () => {
+  fenced(db, lease, () => {
     for (const scene of manifest.scenes) {
       const sceneRowId = `${job.id}:${scene.id}`;
       db.prepare(
@@ -359,32 +512,14 @@ const planJob = (deps: JobDeps, lease: Lease): void => {
       const activeAssetId = current?.active_asset_id ?? null;
 
       for (const chunk of planChunks(scene.startFrame, scene.endFrame)) {
-        const dependencyDigest = sha256(
-          [
-            ...scene.dependencyAssetIds.map((id) => `${id}:${assetHashById.get(id) ?? "missing"}`),
-            ...(scene.dependsOnSceneIds ?? []).flatMap((sceneId) =>
-              (scenesById.get(sceneId)?.dependencyAssetIds ?? []).map((id) => `${id}:${assetHashById.get(id) ?? "missing"}`),
-            ),
-          ].join("|"),
-        );
-        const cacheKey = chunkCacheKey({
-          sourceDigest: manifestHash,
-          compositionId: manifest.compositionId,
-          startFrame: chunk.startFrame,
-          endFrame: chunk.endFrame,
-          baseProps: manifest.baseProps ?? { title: manifest.name },
-          activeAssetId,
-          dependencyDigest,
-          fps: manifest.fps,
-          width: manifest.width,
-          height: manifest.height,
-        });
+        const chunkId = `${job.id}:${scene.id}:${chunk.index}`;
+        const cacheKey = cacheKeyFor(config, manifest, manifestHash, scene, chunk, activeAssetId);
         db.prepare(
           `INSERT OR IGNORE INTO chunks (id, job_id, scene_id, chunk_index, start_frame, end_frame, state, cache_key,
              active_asset_id, generation, attempt_count, updated_at)
            VALUES (?,?,?,?,?,?, 'PENDING', ?,?,?,0,?)`,
         ).run(
-          `${job.id}:${scene.id}:${chunk.index}`,
+          chunkId,
           job.id,
           sceneRowId,
           chunk.index,
@@ -395,6 +530,9 @@ const planJob = (deps: JobDeps, lease: Lease): void => {
           job.generation,
           now(),
         );
+        // A deploy between runs changes the renderer, so work not yet rendered
+        // must be keyed against the renderer that will actually draw it.
+        db.prepare("UPDATE chunks SET cache_key = ? WHERE id = ? AND state != 'COMMITTED'").run(cacheKey, chunkId);
       }
     }
     persistCounts(db, job.id);
@@ -433,24 +571,13 @@ const buildPlan = (db: Db, jobId: string, manifest: ProjectManifest): PropPlan =
 
 type PauseOutcome = "continue" | "paused" | "cancelled" | "stopped";
 
-const ACTIVE_JOB_STATES = [
-  "QUEUED",
-  "PREPARING",
-  "RENDERING",
-  "VERIFYING",
-  "REPAIRING",
-  "ASSEMBLING",
-  "FINAL_VERIFYING",
-  "BACKING_UP",
-];
-
-/** True while the job is still ours and still meant to run. */
-const stillActive = (db: Db, lease: Lease): boolean => {
-  const row = readJob(db, lease.jobId);
-  return ACTIVE_JOB_STATES.includes(row.state) && row.desired_control !== "pause" && row.desired_control !== "cancel";
-};
-
 const honourControl = (deps: JobDeps, lease: Lease): PauseOutcome => {
+  // The API can pause or cancel a queued job without a worker, so the stored
+  // state is authoritative even when no control flag was set.
+  const row = readJob(deps.db, lease.jobId);
+  if (row.state === "PAUSED") return "paused";
+  if (row.state === "CANCELLED") return "cancelled";
+
   const control = controlRequested(deps.db, lease.jobId);
   if (control === "pause") {
     setState(deps, lease, "PAUSED", { phase: "paused_by_owner" });
@@ -463,6 +590,31 @@ const honourControl = (deps: JobDeps, lease: Lease): PauseOutcome => {
     return "cancelled";
   }
   return "continue";
+};
+
+/** Render seconds actually spent, against the cap frozen into this brief. */
+const renderBudget = (db: Db, config: NightcutConfig, jobId: string): { usedSeconds: number; limitSeconds: number } => {
+  const used = db
+    .prepare("SELECT COALESCE(SUM(quantity_int), 0) AS total FROM usage_ledger WHERE job_id = ? AND metric = 'render_seconds'")
+    .get(jobId) as { total: number };
+  return { usedSeconds: Number(used.total), limitSeconds: briefPolicy(db, config, jobId).renderSecondsLimit };
+};
+
+const stopForRenderBudget = (deps: JobDeps, lease: Lease, usedSeconds: number, limitSeconds: number): void => {
+  const generation = readJob(deps.db, lease.jobId).generation;
+  setState(deps, lease, "FAILED", {
+    phase: "budget_exceeded",
+    failureCode: "BUDGET_EXCEEDED",
+    failureMessage: `The frozen render budget of ${String(limitSeconds)} s was reached after ${String(usedSeconds)} s of rendering. Start a new brief with a higher cap to continue.`,
+    terminal: true,
+  });
+  appendEvent(deps.db, {
+    jobId: lease.jobId,
+    type: "job.budget_exceeded",
+    payload: { usedSeconds, limitSeconds },
+    actor: "WORKER",
+    generation,
+  });
 };
 
 const verifyChunkMedia = async (
@@ -485,8 +637,8 @@ const verifyChunkMedia = async (
       }
       if (probe.video.codec !== "h264") problems.push(`video codec ${probe.video.codec}`);
     }
-    // Every scene carries a narration track, so a chunk without audio is a real
-    // defect and would also break the exact-frame assembly join.
+    // Silent ranges are given a silent track before this check, so a chunk with
+    // no audio is a real defect and would break the exact-frame assembly join.
     if (probe.audio === null) problems.push("no audio stream");
     const decode = await decodeCheck(file, deps.config);
     if (!decode.ok) problems.push(`decode errors: ${decode.errors.slice(0, 3).join(" | ")}`);
@@ -501,7 +653,21 @@ const verifyChunkMedia = async (
   }
 };
 
-/** Renders every chunk that is not committed. Returns false when the run must stop. */
+/** True once the render in flight should be killed: cancelled, or no longer ours. */
+const renderMustStop = (db: Db, lease: Lease): boolean => {
+  const row = db.prepare("SELECT state, desired_control, worker_id, lease_epoch FROM jobs WHERE id = ?").get(lease.jobId) as
+    | { state: string; desired_control: string | null; worker_id: string | null; lease_epoch: number }
+    | undefined;
+  return (
+    !row ||
+    row.worker_id !== lease.workerId ||
+    row.lease_epoch !== lease.leaseEpoch ||
+    row.state === "CANCELLED" ||
+    row.desired_control === "cancel"
+  );
+};
+
+/** Renders every chunk that is not committed. */
 const renderChunks = async (deps: JobDeps, lease: Lease): Promise<PauseOutcome> => {
   const { db, config, blobs } = deps;
   const { manifest } = manifestOf(db, lease.jobId);
@@ -524,7 +690,7 @@ const renderChunks = async (deps: JobDeps, lease: Lease): Promise<PauseOutcome> 
       )
       .get(chunk.cache_key, lease.jobId) as { blob_sha256: string } | undefined;
     if (cached && (await blobs.exists(cached.blob_sha256))) {
-      immediate(db, () => {
+      fenced(db, lease, () => {
         db.prepare("UPDATE chunks SET state='COMMITTED', blob_sha256=?, updated_at=? WHERE id=? AND job_id=?").run(
           cached.blob_sha256,
           now(),
@@ -547,13 +713,13 @@ const renderChunks = async (deps: JobDeps, lease: Lease): Promise<PauseOutcome> 
           result: { reusedFromAnotherJob: true },
         });
         persistCounts(db, lease.jobId);
-      });
-      appendEvent(db, {
-        jobId: lease.jobId,
-        type: "chunk.reused",
-        payload: { chunkId: chunk.id, sha256: cached.blob_sha256 },
-        actor: "WORKER",
-        generation: job.generation,
+        appendEvent(db, {
+          jobId: lease.jobId,
+          type: "chunk.reused",
+          payload: { chunkId: chunk.id, sha256: cached.blob_sha256 },
+          actor: "WORKER",
+          generation: job.generation,
+        });
       });
       continue;
     }
@@ -562,13 +728,24 @@ const renderChunks = async (deps: JobDeps, lease: Lease): Promise<PauseOutcome> 
       db.prepare("UPDATE chunks SET state='PENDING', updated_at=? WHERE id=?").run(now(), chunk.id);
     }
 
+    const budget = renderBudget(db, config, lease.jobId);
+    if (budget.usedSeconds >= budget.limitSeconds) {
+      stopForRenderBudget(deps, lease, budget.usedSeconds, budget.limitSeconds);
+      return "stopped";
+    }
+    const lowDisk = await diskProblem(config);
+    if (lowDisk) {
+      stopForDisk(deps, lease, lowDisk);
+      return "stopped";
+    }
+
     const attemptNumber = chunk.attempt_count + 1;
     const attemptId = newId("att");
-    const attemptDir = join(directories(config.dataDir).attempts, lease.jobId, chunk.scene_id, String(chunk.chunk_index), String(attemptNumber));
+    const attemptDir = join(directories(config.dataDir).attempts, lease.jobId, chunk.scene_id.replace(/:/g, "_"), String(chunk.chunk_index), String(attemptNumber));
     const outputPath = join(attemptDir, "segment.mp4");
     await mkdir(attemptDir, { recursive: true });
 
-    immediate(db, () => {
+    fenced(db, lease, () => {
       db.prepare(
         `INSERT INTO attempts (id, job_id, chunk_id, attempt_number, generation, lease_epoch, worker_id, state,
            started_at) VALUES (?,?,?,?,?,?,?, 'RUNNING', ?)`,
@@ -588,6 +765,8 @@ const renderChunks = async (deps: JobDeps, lease: Lease): Promise<PauseOutcome> 
     });
 
     const plan = buildPlan(db, lease.jobId, manifest);
+    const renderStartedAt = Date.now();
+    let progressWrittenAt = 0;
     const outcome = await renderRange({
       rendererDir: config.rendererDir,
       request: {
@@ -598,7 +777,7 @@ const renderChunks = async (deps: JobDeps, lease: Lease): Promise<PauseOutcome> 
         startFrame: chunk.start_frame,
         endFrame: chunk.end_frame,
         outputPath,
-        concurrency: 1,
+        concurrency: config.limits.maxRenderConcurrency,
       },
       noProgressTimeoutMs: 120_000,
       // Wall-clock budget for this chunk: its own duration with a floor of five
@@ -607,98 +786,95 @@ const renderChunks = async (deps: JobDeps, lease: Lease): Promise<PauseOutcome> 
         2_000_000_000,
         Math.max(5 * 60_000, ((chunk.end_frame - chunk.start_frame) / manifest.fps) * 60_000),
       ),
+      shouldAbort: () => renderMustStop(db, lease),
       onSpawn: (pid) => {
         db.prepare("UPDATE attempts SET pid = ? WHERE id = ?").run(pid, attemptId);
       },
       onEvent: (event) => {
-        if (event.event === "progress") {
-          db.prepare("UPDATE attempts SET progress_json = ? WHERE id = ?").run(
-            JSON.stringify({ renderedFrames: event.renderedFrames, totalFrames: event.totalFrames }),
-            attemptId,
-          );
+        if (event.event !== "progress") return;
+        // At most one progress write a second, plus the final frame.
+        if (event.renderedFrames !== event.totalFrames && Date.now() - progressWrittenAt < 1_000) return;
+        progressWrittenAt = Date.now();
+        db.prepare("UPDATE attempts SET progress_json = ? WHERE id = ?").run(
+          JSON.stringify({ renderedFrames: event.renderedFrames, totalFrames: event.totalFrames }),
+          attemptId,
+        );
+        appendEvent(db, {
+          jobId: lease.jobId,
+          type: "chunk.progress",
+          payload: {
+            chunkId: chunk.id,
+            sceneId: chunk.scene_id,
+            renderedFrames: event.renderedFrames,
+            totalFrames: event.totalFrames,
+          },
+          actor: "WORKER",
+          generation: job.generation,
+        });
+      },
+    });
+    const renderSeconds = Math.max(1, Math.round((Date.now() - renderStartedAt) / 1000));
+    db.prepare(
+      `INSERT INTO usage_ledger (id, job_id, provider_call_id, metric, quantity_int, unit, status, source, recorded_at)
+       VALUES (?,?,NULL,'render_seconds',?,'seconds','ACTUAL','renderer',?)`,
+    ).run(newId("use"), lease.jobId, renderSeconds, now());
+
+    if (!outcome.ok && outcome.classification === "RENDER_ABORTED") {
+      // Throws when the lease is gone; a cancel is honoured at the top of the loop.
+      fenced(db, lease, () => {
+        db.prepare("UPDATE attempts SET state='CANCELLED', ended_at=? WHERE id=?").run(now(), attemptId);
+        db.prepare("UPDATE chunks SET state='PENDING', updated_at=? WHERE id=?").run(now(), chunk.id);
+      });
+      continue;
+    }
+
+    let failure: { classification: string; details: string; preferred?: RepairAction } | null = null;
+    let media: Awaited<ReturnType<typeof verifyChunkMedia>> | null = null;
+    if (!outcome.ok) {
+      failure = { classification: outcome.classification, details: outcome.details };
+    } else {
+      try {
+        const addedSilence = await ensureAudioTrack(
+          outcome.outputPath,
+          (chunk.end_frame - chunk.start_frame) / manifest.fps,
+          config,
+        );
+        if (addedSilence) {
           appendEvent(db, {
             jobId: lease.jobId,
-            type: "chunk.progress",
-            payload: {
-              chunkId: chunk.id,
-              sceneId: chunk.scene_id,
-              renderedFrames: event.renderedFrames,
-              totalFrames: event.totalFrames,
-            },
+            type: "chunk.silent_audio_added",
+            payload: { chunkId: chunk.id, sceneId: chunk.scene_id, range: [chunk.start_frame, chunk.end_frame] },
             actor: "WORKER",
             generation: job.generation,
           });
         }
-      },
-    });
+        media = await verifyChunkMedia(deps, manifest, chunk, outcome.outputPath);
+      } catch (error) {
+        media = { ok: false, detail: describeGatewayError(error), probe: null };
+      }
+      if (!media.ok) failure = { classification: "ARTIFACT_INVALID", details: media.detail, preferred: "REBUILD_CORRUPT_CHUNK" };
+    }
 
-    if (!outcome.ok) {
-      immediate(db, () => {
-        db.prepare("UPDATE attempts SET state='FAILED', ended_at=?, failure_code=? WHERE id=?").run(
-          now(),
-          outcome.classification,
-          attemptId,
-        );
-        db.prepare("UPDATE chunks SET state='FAILED', failure_code=?, updated_at=? WHERE id=?").run(
-          outcome.classification,
-          now(),
-          chunk.id,
-        );
+    if (failure) {
+      const code = failure.classification;
+      fenced(db, lease, () => {
+        db.prepare("UPDATE attempts SET state='FAILED', ended_at=?, failure_code=? WHERE id=?").run(now(), code, attemptId);
+        db.prepare("UPDATE chunks SET state='FAILED', failure_code=?, updated_at=? WHERE id=?").run(code, now(), chunk.id);
       });
-      const action = await handleRenderFailure(deps, lease, chunk, outcome.classification, outcome.details, attemptNumber);
+      const action = await handleRenderFailure(deps, lease, chunk, code, failure.details, failure.preferred);
       if (action === "stop") return "stopped";
       continue;
     }
 
-    const media = await verifyChunkMedia(deps, manifest, chunk, outcome.outputPath);
-    if (!media.ok) {
-      immediate(db, () => {
-        db.prepare("UPDATE attempts SET state='FAILED', ended_at=?, failure_code='ARTIFACT_INVALID' WHERE id=?").run(now(), attemptId);
-        db.prepare("UPDATE chunks SET state='FAILED', failure_code='ARTIFACT_INVALID', updated_at=? WHERE id=?").run(now(), chunk.id);
-        const checkId = recordCheck(db, {
-          jobId: lease.jobId,
-          sceneId: chunk.scene_id,
-          artifactKind: "scene_chunk",
-          artifactSha256: null,
-          generation: job.generation,
-          type: "CHUNK_MEDIA",
-          status: "FAIL",
-          config: { expectedFrames: chunk.end_frame - chunk.start_frame, width: manifest.width, height: manifest.height },
-          result: { detail: media.detail },
-        });
-        recordFinding(db, {
-          checkId,
-          jobId: lease.jobId,
-          sceneId: chunk.scene_id,
-          code: "CHUNK_MEDIA_INVALID",
-          severity: "BLOCKING",
-          observed: media.detail,
-        });
-      });
-      const rebuild = await handleRenderFailure(
-        deps,
-        lease,
-        chunk,
-        "ARTIFACT_INVALID",
-        media.detail,
-        attemptNumber,
-        "REBUILD_CORRUPT_CHUNK",
-      );
-      if (rebuild === "stop") return "stopped";
-      continue;
-    }
-
-    const blob = await blobs.putFile(outcome.outputPath);
-    immediate(db, () => {
-      db.prepare(
-        "INSERT OR IGNORE INTO blobs (id, workspace_id, sha256, bytes, relative_path, media_type, created_at, last_verified_at) VALUES (?,?,?,?,?,?,?,?)",
-      ).run(newId("blb"), "ws_owner", blob.sha256, blob.bytes, `sha256/${blob.sha256.slice(0, 2)}/${blob.sha256}`, "video/mp4", now(), now());
+    const blob = await blobs.putFile(outputPath);
+    fenced(db, lease, () => {
+      registerBlob(db, blob, "video/mp4");
       db.prepare("UPDATE attempts SET state='SUCCEEDED', ended_at=?, output_sha256=?, exit_code=0 WHERE id=?").run(
         now(),
         blob.sha256,
         attemptId,
       );
-      db.prepare("UPDATE chunks SET state='COMMITTED', blob_sha256=?, updated_at=? WHERE id=?").run(blob.sha256, now(), chunk.id);
+      db.prepare("UPDATE chunks SET state='COMMITTED', blob_sha256=?, failure_code=NULL, updated_at=? WHERE id=?").run(blob.sha256, now(), chunk.id);
       db.prepare(
         `INSERT INTO artifacts (id, job_id, chunk_id, blob_sha256, kind, generation, verification_status, metadata_json, created_at)
          VALUES (?,?,?,?, 'scene_chunk', ?, 'VERIFIED', ?, ?)`,
@@ -708,7 +884,7 @@ const renderChunks = async (deps: JobDeps, lease: Lease): Promise<PauseOutcome> 
         chunk.id,
         blob.sha256,
         job.generation,
-        JSON.stringify({ frames: chunk.end_frame - chunk.start_frame, probe: media.probe?.video ?? null }),
+        JSON.stringify({ frames: chunk.end_frame - chunk.start_frame, probe: media?.probe?.video ?? null }),
         now(),
       );
       recordCheck(db, {
@@ -720,17 +896,19 @@ const renderChunks = async (deps: JobDeps, lease: Lease): Promise<PauseOutcome> 
         type: "CHUNK_MEDIA",
         status: "PASS",
         config: { expectedFrames: chunk.end_frame - chunk.start_frame },
-        result: { detail: media.detail, probe: media.probe?.video ?? null },
+        result: { detail: media?.detail ?? null, probe: media?.probe?.video ?? null },
       });
       persistCounts(db, lease.jobId);
+      appendEvent(db, {
+        jobId: lease.jobId,
+        type: "artifact.committed",
+        payload: { chunkId: chunk.id, sha256: blob.sha256, bytes: blob.bytes, frames: chunk.end_frame - chunk.start_frame },
+        actor: "WORKER",
+        generation: job.generation,
+      });
     });
-    appendEvent(db, {
-      jobId: lease.jobId,
-      type: "artifact.committed",
-      payload: { chunkId: chunk.id, sha256: blob.sha256, bytes: blob.bytes, frames: chunk.end_frame - chunk.start_frame },
-      actor: "WORKER",
-      generation: job.generation,
-    });
+    // The verified bytes now live in the blob store; keep one copy on disk.
+    await rm(outputPath, { force: true });
   }
 };
 
@@ -747,42 +925,54 @@ const handleRenderFailure = async (
   chunk: ChunkRow,
   classification: string,
   details: string,
-  attemptNumber: number,
   preferredAction?: RepairAction,
 ): Promise<FailureAction> => {
   const { db, config } = deps;
-  const job = readJob(db, lease.jobId);
+  const job = assertLease(db, lease);
+  const policy = briefPolicy(db, config, lease.jobId);
   const sceneRowId = chunk.scene_id;
   const sceneRow = db.prepare("SELECT * FROM job_scenes WHERE id = ?").get(sceneRowId) as SceneRow | undefined;
-  const remaining = config.limits.maxAttemptsPerChunk - attemptNumber;
+  // Only real failures in this generation count: an interrupted worker or a
+  // replaced take does not use up the retry allowance.
+  const failed = (
+    db
+      .prepare("SELECT COUNT(*) AS n FROM attempts WHERE chunk_id = ? AND generation = ? AND state = 'FAILED'")
+      .get(chunk.id, job.generation) as { n: number }
+  ).n;
+  const attemptNumber = chunk.attempt_count + 1;
+  const remaining = Math.max(0, policy.maxAttemptsPerChunk - failed);
 
-  const checkId = recordCheck(db, {
-    jobId: lease.jobId,
-    sceneId: sceneRowId,
-    artifactKind: "scene_chunk",
-    artifactSha256: null,
-    generation: job.generation,
-    type: "CHUNK_RENDER",
-    status: "FAIL",
-    config: { classification, attemptNumber },
-    result: { details: details.slice(0, 2000) },
-  });
-  const findingId = recordFinding(db, {
-    checkId,
-    jobId: lease.jobId,
-    sceneId: sceneRowId,
-    code: classification === "ARTIFACT_INVALID" ? "ARTIFACT_CORRUPT" : "RENDER_FAILED",
-    severity: "BLOCKING",
-    observed: details.slice(0, 1000),
+  const findingId = fenced(db, lease, () => {
+    const checkId = recordCheck(db, {
+      jobId: lease.jobId,
+      sceneId: sceneRowId,
+      artifactKind: "scene_chunk",
+      artifactSha256: null,
+      generation: job.generation,
+      type: classification === "ARTIFACT_INVALID" ? "CHUNK_MEDIA" : "CHUNK_RENDER",
+      status: "FAIL",
+      config: { classification, attemptNumber },
+      result: { details: details.slice(0, 2000) },
+    });
+    return recordFinding(db, {
+      checkId,
+      jobId: lease.jobId,
+      sceneId: sceneRowId,
+      code: classification === "ARTIFACT_INVALID" ? "ARTIFACT_CORRUPT" : "RENDER_FAILED",
+      severity: "BLOCKING",
+      observed: details.slice(0, 1000),
+    });
   });
 
-  const deterministic = DETERMINISTIC_CLASSIFICATIONS.has(classification);
-  if (deterministic) {
-    setState(deps, lease, "NEEDS_INPUT", { phase: "render_rejected", failureCode: classification });
+  const needsInput = (phase: string, code: string): FailureAction => {
+    setState(deps, lease, "NEEDS_INPUT", {
+      phase,
+      failureCode: code,
+      failureMessage: `Scene ${sceneRow?.label ?? chunk.scene_id} failed with ${classification}. ${redact(details).slice(0, 300)}`,
+    });
     return "stop";
-  }
-
-  if (remaining > 0 && classification !== "ARTIFACT_INVALID") {
+  };
+  const policyRetry = (): FailureAction => {
     appendEvent(db, {
       jobId: lease.jobId,
       type: "policy.retry",
@@ -791,7 +981,10 @@ const handleRenderFailure = async (
       generation: job.generation,
     });
     return "retry";
-  }
+  };
+
+  if (DETERMINISTIC_CLASSIFICATIONS.has(classification)) return needsInput("render_rejected", classification);
+  if (remaining > 0 && classification !== "ARTIFACT_INVALID") return policyRetry();
 
   const allowed: RepairAction[] = ["REQUEST_INPUT", "STOP_FAILED"];
   if (preferredAction && remaining > 0) allowed.unshift(preferredAction);
@@ -814,8 +1007,8 @@ const handleRenderFailure = async (
     missingTerms: [],
     chunkIds: [chunk.id],
     remainingAttempts: remaining,
-    currentConcurrency: 1,
-    logExcerpt: details.split("\n").slice(0, 20),
+    currentConcurrency: config.limits.maxRenderConcurrency,
+    logExcerpt: redact(details).split("\n").slice(0, 20),
     allowedActions: allowed,
   };
   const context: DecisionContext = {
@@ -827,62 +1020,52 @@ const handleRenderFailure = async (
     approvedAssetIds: evidence.approvedAssetIds,
     activeAssetId: evidence.activeAssetId,
     chunkIds: evidence.chunkIds,
-    currentConcurrency: 1,
+    currentConcurrency: config.limits.maxRenderConcurrency,
     remainingAttempts: remaining,
     allowedActions: allowed,
   };
 
-  if (deps.connectors.ollama.client) {
-    const outcome = await proposeRepair(deps.connectors.ollama.client, config.model, evidence, context);
+  if (
+    policy.providerMode === "live" &&
+    deps.connectors.ollama.client &&
+    modelPaymentRefusedAt(db) === null &&
+    modelCallCount(db, lease.jobId) < config.limits.maxModelCalls
+  ) {
+    const outcome = await proposeRepair(deps.connectors.ollama.client, policy.model, evidence, context);
+    assertLease(db, lease);
     if (outcome.ok) {
+      const action = outcome.proposal.decision.action;
+      const retries = action === "RETRY_CHUNK" || action === "REBUILD_CORRUPT_CHUNK";
       db.prepare(
         `INSERT INTO decisions (id, job_id, generation, finding_id, actor, proposal_json, validation_status, action, outcome, evidence_json, created_at)
-         VALUES (?,?,?,?, 'MODEL', ?, 'VALID', ?, 'PROPOSED', ?, ?)`,
+         VALUES (?,?,?,?, 'MODEL', ?, 'VALID', ?, ?, ?, ?)`,
       ).run(
         newId("dec"),
         lease.jobId,
         job.generation,
         findingId,
         JSON.stringify(outcome.proposal.decision),
-        outcome.proposal.decision.action,
+        action,
+        retries ? "EXECUTED" : "NEEDS_INPUT",
         JSON.stringify({ model: outcome.proposal.model, attempts: outcome.proposal.attempts }),
         now(),
       );
       appendEvent(db, {
         jobId: lease.jobId,
         type: "decision.validated",
-        payload: { action: outcome.proposal.decision.action, summary: describeAction(outcome.proposal.decision) },
+        payload: { action, summary: describeAction(outcome.proposal.decision) },
         actor: "MODEL",
         generation: job.generation,
       });
-      if (outcome.proposal.decision.action === "RETRY_CHUNK") {
-        db.prepare("UPDATE chunks SET state='PENDING', updated_at=? WHERE id=?").run(now(), chunk.id);
-        return "retry";
-      }
-    } else {
-      db.prepare(
-        `INSERT INTO decisions (id, job_id, generation, finding_id, actor, proposal_json, validation_status, action, outcome, evidence_json, created_at)
-         VALUES (?,?,?,?, 'MODEL', ?, 'REJECTED', NULL, ?, ?, ?)`,
-      ).run(
-        newId("dec"),
-        lease.jobId,
-        job.generation,
-        findingId,
-        outcome.rawOutput === null ? null : JSON.stringify({ raw: outcome.rawOutput.slice(0, 4000) }),
-        outcome.reason,
-        JSON.stringify({ detail: outcome.detail, status: outcome.status, validationErrors: outcome.validationErrors }),
-        now(),
-      );
-      deps.log("repair.model_unavailable", { jobId: lease.jobId, detail: outcome.detail });
+      return retries ? "retry" : needsInput("render_repair_required", "RETRY_EXHAUSTED");
     }
+    await recordModelFailure(deps, lease, findingId, outcome);
+    deps.log("repair.model_unavailable", { jobId: lease.jobId, detail: outcome.detail });
   }
 
-  setState(deps, lease, "NEEDS_INPUT", {
-    phase: "render_repair_required",
-    failureCode: "RETRY_EXHAUSTED",
-    failureMessage: `Scene ${sceneRow?.label ?? chunk.scene_id} failed with ${classification}. ${details.slice(0, 300)}`,
-  });
-  return "stop";
+  // Rebuilding a corrupt chunk is a safe technical step that needs no model.
+  if (remaining > 0) return policyRetry();
+  return needsInput("render_repair_required", "RETRY_EXHAUSTED");
 };
 
 const chunkPathsForScene = async (
@@ -908,13 +1091,92 @@ type SceneVerdict = {
   comparison: NarrationComparison | null;
   transcript: TranscriptionResult | null;
   findingId: string | null;
+  /** Set when the audio was never judged: the provider could not be reached. */
+  unavailable?: { code: string; message: string };
+};
+
+/** Sends audio to the provider and records the call, the usage and the cleanup. */
+const transcribeRecorded = async (
+  deps: JobDeps,
+  lease: Lease,
+  input: {
+    audio: { path: string; contentType: string; sha256: string };
+    sceneRowId: string | null;
+    operation: "transcribe_scene" | "transcribe_final";
+    models: string[];
+  },
+): Promise<TranscriptionResult> => {
+  const { db, config } = deps;
+  const simulated = briefPolicy(db, config, lease.jobId).providerMode === "simulated";
+  // A simulated brief never touches a provider client, whatever is configured.
+  const client = simulated ? null : deps.connectors.assemblyai.client!;
+  const provider = simulated ? "simulated" : "assemblyai";
+  const callId = newId("pc");
+  db.prepare(
+    `INSERT INTO provider_calls (id, job_id, provider, operation, request_digest, state, attempts, created_at, updated_at)
+     VALUES (?,?,?,?,?, 'SENT', 1, ?, ?)`,
+  ).run(callId, lease.jobId, provider, input.operation, sha256(`${input.audio.sha256}:${input.models.join(",")}`), now(), now());
+
+  let transcript: TranscriptionResult;
+  try {
+    transcript = client
+      ? await transcribeAudioFile(client, input.audio.path, { models: input.models, contentType: input.audio.contentType })
+      : await simulatedTranscript(config.sampleProjectDir, simulatedSegments(db, lease.jobId, input.sceneRowId));
+  } catch (error) {
+    db.prepare("UPDATE provider_calls SET state='FAILED', redacted_error=?, http_status=?, updated_at=? WHERE id=?").run(
+      redact(describeGatewayError(error)).slice(0, 800),
+      (error as { status?: number | null }).status ?? null,
+      now(),
+      callId,
+    );
+    throw error;
+  }
+
+  const transcriptRowId = newId("trs");
+  fenced(db, lease, () => {
+    db.prepare("UPDATE provider_calls SET state='SUCCEEDED', external_id=?, http_status=?, updated_at=? WHERE id=?").run(
+      transcript.transcriptId,
+      simulated ? null : 200,
+      now(),
+      callId,
+    );
+    db.prepare(
+      `INSERT INTO transcripts (id, job_id, scene_id, audio_blob_sha256, provider_call_id, external_id, model, language,
+         status, words_json, raw_text, config_hash, created_at) VALUES (?,?,?,?,?,?,?,?, 'completed', ?,?,?,?)`,
+    ).run(
+      transcriptRowId,
+      lease.jobId,
+      input.sceneRowId,
+      input.audio.sha256,
+      callId,
+      // No provider object exists to delete after a simulation.
+      simulated ? null : transcript.transcriptId,
+      transcript.model,
+      transcript.language,
+      JSON.stringify(transcript.words),
+      transcript.text,
+      sha256(`${input.models.join(",")}:${input.audio.sha256}`),
+      now(),
+    );
+    // Only real provider work is metered.
+    if (!simulated) {
+      db.prepare(
+        "INSERT INTO usage_ledger (id, job_id, provider_call_id, metric, quantity_int, unit, status, source, recorded_at) VALUES (?,?,?,?,?,'seconds','ACTUAL','assemblyai',?)",
+      ).run(newId("use"), lease.jobId, callId, "transcribed_seconds", Math.round(transcript.audioDurationSeconds ?? 0), now());
+    }
+  });
+  // The words are stored locally, so the provider copy is no longer needed. An
+  // unconfirmed deletion stays visible as a null deleted_provider_at.
+  if (client && (await deleteTranscriptQuietly(client, transcript.transcriptId))) {
+    db.prepare("UPDATE transcripts SET deleted_provider_at = ? WHERE id = ?").run(now(), transcriptRowId);
+  }
+  return transcript;
 };
 
 const verifySceneNarration = async (
   deps: JobDeps,
   lease: Lease,
   scene: SceneRow,
-  manifest: ProjectManifest,
   recheck: boolean,
 ): Promise<SceneVerdict> => {
   const { db, config } = deps;
@@ -922,29 +1184,46 @@ const verifySceneNarration = async (
     updateScene(db, scene.id, "NOT_APPLICABLE");
     return { sceneRow: scene, status: "NOT_APPLICABLE", comparison: null, transcript: null, findingId: null };
   }
-  const client = deps.connectors.assemblyai.client;
-  if (!client) {
-    const checkId = recordCheck(db, {
-      jobId: lease.jobId,
-      sceneId: scene.id,
-      artifactKind: "narration",
-      artifactSha256: null,
-      generation: readJob(db, lease.jobId).generation,
-      type: "NARRATION_TRANSCRIPT",
+  const policy = briefPolicy(db, config, lease.jobId);
+
+  /** Nothing was learned about the audio, so the scene stays pending. */
+  const unavailable = (code: string, detail: string): SceneVerdict => {
+    const findingId = fenced(db, lease, () => {
+      supersedeFindings(db, lease.jobId, scene.id);
+      const checkId = recordCheck(db, {
+        jobId: lease.jobId,
+        sceneId: scene.id,
+        artifactKind: "narration",
+        artifactSha256: null,
+        generation: readJob(db, lease.jobId).generation,
+        type: "NARRATION_TRANSCRIPT",
+        status: "UNCERTAIN",
+        config: { transport: deps.connectors.assemblyai.status.transport, models: policy.sttModels },
+        result: { detail },
+      });
+      updateScene(db, scene.id, "PENDING");
+      return recordFinding(db, {
+        checkId,
+        jobId: lease.jobId,
+        sceneId: scene.id,
+        code,
+        severity: "BLOCKING",
+        observed: detail.slice(0, 900),
+      });
+    });
+    return {
+      sceneRow: scene,
       status: "UNCERTAIN",
-      config: { transport: deps.connectors.assemblyai.status.transport },
-      result: { detail: deps.connectors.assemblyai.status.detail },
-    });
-    const findingId = recordFinding(db, {
-      checkId,
-      jobId: lease.jobId,
-      sceneId: scene.id,
-      code: "CONNECTOR_UNAVAILABLE",
-      severity: "BLOCKING",
-      observed: deps.connectors.assemblyai.status.detail,
-    });
-    updateScene(db, scene.id, "UNCERTAIN");
-    return { sceneRow: scene, status: "UNCERTAIN", comparison: null, transcript: null, findingId };
+      comparison: null,
+      transcript: null,
+      findingId,
+      unavailable: { code: "CONNECTOR_UNAVAILABLE", message: `Narration for ${scene.label} could not be checked. ${detail.slice(0, 300)}` },
+    };
+  };
+
+  const simulated = policy.providerMode === "simulated";
+  if (!simulated && !deps.connectors.assemblyai.client) {
+    return unavailable("CONNECTOR_UNAVAILABLE", deps.connectors.assemblyai.status.detail);
   }
 
   const { paths, hashes } = await chunkPathsForScene(deps, lease.jobId, scene.id);
@@ -952,116 +1231,88 @@ const verifySceneNarration = async (
 
   const audioDir = join(directories(config.dataDir).tmp, lease.jobId);
   await mkdir(audioDir, { recursive: true });
-  const audioPath = join(audioDir, `${scene.scene_id}.wav`);
-  if (paths.length === 1) await extractSpeechAudio(paths[0]!, audioPath, config);
-  else {
+  let source = paths[0]!;
+  if (paths.length > 1) {
     const listPath = join(audioDir, `${scene.scene_id}.txt`);
+    source = join(audioDir, `${scene.scene_id}.joined.wav`);
     await writeFile(listPath, paths.map((path) => `file '${path.replace(/'/g, "'\\''")}'`).join("\n"), "utf8");
     const run = await runProcess(
       config.ffmpeg,
-      ["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", listPath, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", audioPath],
+      ["-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", listPath, "-vn", "-ac", "1", "-ar", "16000", "-c:a", "pcm_s16le", source],
       { timeoutMs: 10 * 60_000 },
     );
     if (run.code !== 0) throw new Error(`Scene audio concat failed: ${run.stderr.slice(0, 400)}`);
   }
-
-  const callId = newId("pc");
-  db.prepare(
-    `INSERT INTO provider_calls (id, job_id, provider, operation, request_digest, state, attempts, created_at, updated_at)
-     VALUES (?,?, 'assemblyai', 'transcribe_scene', ?, 'SENT', 1, ?, ?)`,
-  ).run(callId, lease.jobId, sha256(`${hashes.join(",")}:${scene.expected_text}`), now(), now());
+  const audio = await extractSpeechAudio(source, join(audioDir, `${scene.scene_id}.wav`), config);
 
   let transcript: TranscriptionResult;
   try {
-    transcript = await transcribeAudioFile(client, audioPath, { models: config.sttModels });
+    transcript = await transcribeRecorded(deps, lease, {
+      audio,
+      sceneRowId: scene.id,
+      operation: "transcribe_scene",
+      models: policy.sttModels,
+    });
   } catch (error) {
-    db.prepare("UPDATE provider_calls SET state='FAILED', redacted_error=?, http_status=?, updated_at=? WHERE id=?").run(
-      describeGatewayError(error).slice(0, 800),
-      (error as { status?: number | null }).status ?? null,
-      now(),
-      callId,
-    );
+    if (error instanceof LeaseLostError) throw error;
+    return unavailable("TRANSCRIPT_FAILED", describeGatewayError(error));
+  }
+
+  const criticalTerms = extractCriticalTerms(scene.expected_text, policy.glossary);
+  const comparison = compareNarration(scene.expected_text, transcript.words, { criticalTerms });
+  // A second uncertain reading of the same audio is not going to improve.
+  const status = recheck && comparison.status === "UNCERTAIN" ? "FAIL" : comparison.status;
+
+  const findingId = fenced(db, lease, () => {
+    supersedeFindings(db, lease.jobId, scene.id);
     const checkId = recordCheck(db, {
       jobId: lease.jobId,
       sceneId: scene.id,
       artifactKind: "narration",
       artifactSha256: hashes.join(","),
       generation: readJob(db, lease.jobId).generation,
-      type: "NARRATION_TRANSCRIPT",
-      status: "FAIL",
-      config: { models: config.sttModels },
-      result: { error: describeGatewayError(error) },
+      type: "NARRATION_ALIGNMENT",
+      // A match against a fixture is not a verification of the audio.
+      status: simulated && status === "PASS" ? "WARN" : status,
+      config: { rule: "exact-normalised-match", confidentWord: 0.75, maxWer: 0.34, criticalTerms, models: policy.sttModels, recheck, simulated },
+      result: {
+        wer: comparison.wer,
+        substitutions: comparison.substitutions,
+        deletions: comparison.deletions,
+        insertions: comparison.insertions,
+        heard: transcript.text,
+        expected: scene.expected_text,
+        reason: comparison.reason,
+      },
+      elapsedMs: transcript.elapsedMs,
     });
-    const findingId = recordFinding(db, {
+    updateScene(db, scene.id, status);
+    appendEvent(db, {
+      jobId: lease.jobId,
+      type: "scene.state",
+      payload: {
+        sceneId: scene.scene_id,
+        status,
+        wer: comparison.wer,
+        heard: transcript.text,
+        expected: scene.expected_text,
+        transcriptId: transcript.transcriptId,
+        simulated,
+      },
+      actor: "WORKER",
+      generation: readJob(db, lease.jobId).generation,
+    });
+    if (status === "PASS") return null;
+    return recordFinding(db, {
       checkId,
       jobId: lease.jobId,
       sceneId: scene.id,
-      code: "TRANSCRIPT_FAILED",
-      severity: "BLOCKING",
-      observed: describeGatewayError(error).slice(0, 900),
-    });
-    updateScene(db, scene.id, "FAIL");
-    return { sceneRow: scene, status: "FAIL", comparison: null, transcript: null, findingId };
-  }
-
-  db.prepare("UPDATE provider_calls SET state='SUCCEEDED', external_id=?, http_status=200, updated_at=? WHERE id=?").run(
-    transcript.transcriptId,
-    now(),
-    callId,
-  );
-  db.prepare(
-    `INSERT INTO transcripts (id, job_id, scene_id, audio_blob_sha256, provider_call_id, external_id, model, language,
-       status, words_json, raw_text, config_hash, created_at) VALUES (?,?,?,?,?,?,?,?, 'completed', ?,?,?,?)`,
-  ).run(
-    newId("trs"),
-    lease.jobId,
-    scene.id,
-    hashes[0] ?? "",
-    callId,
-    transcript.transcriptId,
-    transcript.model,
-    transcript.language,
-    JSON.stringify(transcript.words),
-    transcript.text,
-    sha256(`${config.sttModels.join(",")}:${hashes.join(",")}`),
-    now(),
-  );
-  db.prepare(
-    "INSERT INTO usage_ledger (id, job_id, provider_call_id, metric, quantity_int, unit, status, source, recorded_at) VALUES (?,?,?,?,?,'seconds','ACTUAL','assemblyai',?)",
-  ).run(newId("use"), lease.jobId, callId, "transcribed_seconds", Math.round(transcript.audioDurationSeconds ?? 0), now());
-
-  const criticalTerms = extractCriticalTerms(scene.expected_text);
-  const comparison = compareNarration(scene.expected_text, transcript.words, { criticalTerms });
-  const status = recheck && comparison.status === "UNCERTAIN" ? "FAIL" : comparison.status;
-
-  const checkId = recordCheck(db, {
-    jobId: lease.jobId,
-    sceneId: scene.id,
-    artifactKind: "narration",
-    artifactSha256: hashes.join(","),
-    generation: readJob(db, lease.jobId).generation,
-    type: "NARRATION_ALIGNMENT",
-    status: recheck && status === "FAIL" ? "FAIL" : comparison.status,
-    config: { maxWer: 0.34, criticalTerms, models: config.sttModels, recheck },
-    result: {
-      wer: comparison.wer,
-      substitutions: comparison.substitutions,
-      deletions: comparison.deletions,
-      insertions: comparison.insertions,
-      heard: transcript.text,
-      expected: scene.expected_text,
-      reason: comparison.reason,
-    },
-    elapsedMs: transcript.elapsedMs,
-  });
-
-  let findingId: string | null = null;
-  if (status !== "PASS") {
-    findingId = recordFinding(db, {
-      checkId,
-      jobId: lease.jobId,
-      sceneId: scene.id,
-      code: comparison.reason === "NO_SPEECH" ? "NARRATION_MISSING" : "NARRATION_MISMATCH",
+      code:
+        status === "UNCERTAIN"
+          ? "NARRATION_UNCERTAIN"
+          : comparison.reason === "NO_SPEECH"
+            ? "NARRATION_MISSING"
+            : "NARRATION_MISMATCH",
       severity: "BLOCKING",
       expected: scene.expected_text,
       observed: transcript.text,
@@ -1073,36 +1324,26 @@ const verifySceneNarration = async (
         tossup: comparison.unexpectedTerms.slice(0, 10),
       },
     });
-  }
-  updateScene(db, scene.id, status === "PASS" ? "PASS" : status === "FAIL" ? "FAIL" : "UNCERTAIN");
-  appendEvent(db, {
-    jobId: lease.jobId,
-    type: "scene.state",
-    payload: {
-      sceneId: scene.scene_id,
-      status,
-      wer: comparison.wer,
-      heard: transcript.text,
-      expected: scene.expected_text,
-      transcriptId: transcript.transcriptId,
-    },
-    actor: "WORKER",
-    generation: readJob(db, lease.jobId).generation,
   });
   return { sceneRow: scene, status, comparison, transcript, findingId };
 };
 
-/** Numbers and capitalised product terms must survive transcription. */
-export const extractCriticalTerms = (text: string): string[] => {
+/** Numbers, capitalised product terms and glossary terms must survive transcription. */
+export const extractCriticalTerms = (text: string, glossary: string[] = []): string[] => {
   const terms = new Set<string>();
   for (const match of text.matchAll(/\b\d+(?:[.,]\d+)?\b/g)) terms.add(match[0]);
   for (const match of text.matchAll(/\b[A-Z][a-zA-Z]{2,}\b/g)) terms.add(match[0]);
+  const spoken = ` ${normalizeForComparison(text).join(" ")} `;
+  for (const term of glossary) {
+    const tokens = normalizeForComparison(term).join(" ");
+    // A glossary term is only required where the approved line actually says it.
+    if (tokens !== "" && spoken.includes(` ${tokens} `)) terms.add(term);
+  }
   return [...terms];
 };
 
 const verifyAllScenes = async (deps: JobDeps, lease: Lease): Promise<SceneVerdict[]> => {
   const { db } = deps;
-  const { manifest } = manifestOf(db, lease.jobId);
   const verdicts: SceneVerdict[] = [];
   // Counts are what the UI shows; refresh them after verification so a verified
   // scene is never reported as pending.
@@ -1114,8 +1355,11 @@ const verifyAllScenes = async (deps: JobDeps, lease: Lease): Promise<SceneVerdic
       verdicts.push({ sceneRow: scene, status: scene.narration_state === "PASS" ? "PASS" : "NOT_APPLICABLE", comparison: null, transcript: null, findingId: null });
       continue;
     }
-    verdicts.push(await verifySceneNarration(deps, lease, scene, manifest, scene.narration_state === "UNCERTAIN"));
+    const verdict = await verifySceneNarration(deps, lease, scene, scene.narration_state === "UNCERTAIN");
+    verdicts.push(verdict);
     flushCounts();
+    // One unreachable provider fails every scene the same way; do not keep calling.
+    if (verdict.unavailable) break;
   }
   flushCounts();
   return verdicts;
@@ -1125,16 +1369,23 @@ const verifyAllScenes = async (deps: JobDeps, lease: Lease): Promise<SceneVerdic
  * Applies a take swap: one generation step, a new cache key for the affected
  * scene's chunks, and no change at all to any other scene's artifacts.
  */
-const swapTake = (db: Db, jobId: string, sceneRowId: string, assetId: string): { generation: number; sceneKey: string } => {
+const swapTake = (
+  db: Db,
+  config: NightcutConfig,
+  jobId: string,
+  sceneRowId: string,
+  assetId: string,
+  guard: () => void = () => {},
+): { generation: number; sceneKey: string } => {
   const { manifest, manifestHash } = manifestOf(db, jobId);
-  const assetHashById = new Map(manifest.assets.map((asset) => [asset.id, asset.sha256]));
-  const scene = db.prepare("SELECT * FROM job_scenes WHERE id = ?").get(sceneRowId) as SceneRow;
-  const manifestScene = manifest.scenes.find((entry) => entry.id === scene.scene_id)!;
-  const newGeneration = readJob(db, jobId).generation + 1;
 
-  immediate(db, () => {
+  const result = immediate(db, () => {
+    guard();
+    const scene = db.prepare("SELECT * FROM job_scenes WHERE id = ?").get(sceneRowId) as SceneRow;
+    const manifestScene = manifest.scenes.find((entry) => entry.id === scene.scene_id)!;
+    const generation = readJob(db, jobId).generation + 1;
     db.prepare("UPDATE jobs SET generation = ?, updated_at = ?, row_version = row_version + 1 WHERE id = ?").run(
-      newGeneration,
+      generation,
       now(),
       jobId,
     );
@@ -1142,44 +1393,34 @@ const swapTake = (db: Db, jobId: string, sceneRowId: string, assetId: string): {
       "UPDATE job_scenes SET active_asset_id = ?, narration_state = 'PENDING', state = 'INVALIDATED', updated_at = ? WHERE id = ?",
     ).run(assetId, now(), sceneRowId);
 
-    const dependencyDigest = sha256(
-      manifestScene.dependencyAssetIds.map((id) => `${id}:${assetHashById.get(id) ?? "missing"}`).join("|"),
-    );
     const chunks = db.prepare("SELECT * FROM chunks WHERE job_id = ? AND scene_id = ?").all(jobId, sceneRowId) as unknown as ChunkRow[];
     for (const chunk of chunks) {
-      const cacheKey = chunkCacheKey({
-        sourceDigest: manifestHash,
-        compositionId: manifest.compositionId,
-        startFrame: chunk.start_frame,
-        endFrame: chunk.end_frame,
-        baseProps: manifest.baseProps ?? { title: manifest.name },
-        activeAssetId: assetId,
-        dependencyDigest,
-        fps: manifest.fps,
-        width: manifest.width,
-        height: manifest.height,
-      });
+      const cacheKey = cacheKeyFor(
+        config,
+        manifest,
+        manifestHash,
+        manifestScene,
+        { startFrame: chunk.start_frame, endFrame: chunk.end_frame },
+        assetId,
+      );
       db.prepare(
         "UPDATE chunks SET state='INVALIDATED', active_asset_id=?, cache_key=?, generation=?, updated_at=? WHERE id=?",
-      ).run(assetId, cacheKey, newGeneration, now(), chunk.id);
+      ).run(assetId, cacheKey, generation, now(), chunk.id);
       db.prepare("UPDATE artifacts SET superseded_at = ? WHERE chunk_id = ? AND superseded_at IS NULL").run(now(), chunk.id);
     }
+    supersedeFindings(db, jobId, sceneRowId);
     persistCounts(db, jobId);
+    return { generation, sceneKey: scene.scene_id };
   });
 
   appendEvent(db, {
     jobId,
     type: "artifact.invalidated",
-    payload: { sceneId: scene.scene_id, assetId, generation: newGeneration },
+    payload: { sceneId: result.sceneKey, assetId, generation: result.generation },
     actor: "POLICY",
-    generation: newGeneration,
+    generation: result.generation,
   });
-  return { generation: newGeneration, sceneKey: scene.scene_id };
-};
-
-const applyTakeSwap = (deps: JobDeps, lease: Lease, sceneRowId: string, assetId: string): void => {
-  assertLease(deps.db, lease);
-  swapTake(deps.db, lease.jobId, sceneRowId, assetId);
+  return result;
 };
 
 /**
@@ -1190,7 +1431,7 @@ export const ownerApproveTake = (
   deps: { db: Db; config: NightcutConfig },
   input: { jobId: string; sceneRowId: string; assetId: string; findingId: string; reason: string },
 ): void => {
-  const { db } = deps;
+  const { db, config } = deps;
   const scene = db.prepare("SELECT * FROM job_scenes WHERE id = ? AND job_id = ?").get(input.sceneRowId, input.jobId) as
     | SceneRow
     | undefined;
@@ -1204,7 +1445,7 @@ export const ownerApproveTake = (
   if (scene.active_asset_id === input.assetId) {
     throw new NightcutError("CONFLICT", { message: `${input.assetId} is already the active take for this scene.` });
   }
-  const { generation } = swapTake(db, input.jobId, input.sceneRowId, input.assetId);
+  const { generation } = swapTake(db, config, input.jobId, input.sceneRowId, input.assetId);
   db.prepare(
     `INSERT INTO decisions (id, job_id, generation, finding_id, actor, proposal_json, validation_status, action, outcome, evidence_json, created_at)
      VALUES (?,?,?,?, 'OWNER', ?, 'VALID', 'USE_APPROVED_TAKE', 'EXECUTED', ?, ?)`,
@@ -1214,7 +1455,7 @@ export const ownerApproveTake = (
     generation - 1,
     input.findingId,
     JSON.stringify({ bindingKey: scene.binding_key, assetId: input.assetId, previousAssetId: scene.active_asset_id }),
-    JSON.stringify({ reason: input.reason, sceneId: scene.scene_id }),
+    JSON.stringify({ reason: input.reason, sceneId: scene.scene_id, previousAssetId: scene.active_asset_id }),
     now(),
   );
   appendEvent(db, {
@@ -1226,23 +1467,95 @@ export const ownerApproveTake = (
   });
 };
 
-type RepairResolution = "repaired" | "needs_input" | "stopped";
+/**
+ * The owner listened and resolves an *uncertain* transcript. A clear mismatch
+ * cannot be overridden, and the report says HUMAN_CONFIRMED rather than PASS.
+ */
+export const ownerConfirmTranscript = (
+  deps: { db: Db },
+  input: { jobId: string; findingId: string; reason: string },
+): void => {
+  const { db } = deps;
+  const row = db
+    .prepare(
+      `SELECT f.code, s.id AS scene_row_id, s.scene_id AS scene_key, s.active_asset_id
+       FROM findings f JOIN job_scenes s ON s.id = f.scene_id WHERE f.id = ? AND f.job_id = ?`,
+    )
+    .get(input.findingId, input.jobId) as
+    | { code: string; scene_row_id: string; scene_key: string; active_asset_id: string | null }
+    | undefined;
+  if (!row || (row.code !== "NARRATION_UNCERTAIN" && row.code !== "FINAL_NARRATION_UNCERTAIN")) {
+    throw new NightcutError("CONFLICT", {
+      message: "Only an uncertain transcript can be confirmed. A clear mismatch needs an approved take or a new brief.",
+    });
+  }
+  const generation = readJob(db, input.jobId).generation;
+  immediate(db, () => {
+    db.prepare(
+      `INSERT INTO decisions (id, job_id, generation, finding_id, actor, proposal_json, validation_status, action, outcome, evidence_json, created_at)
+       VALUES (?,?,?,?, 'OWNER', NULL, 'VALID', 'CONFIRM_ASR', 'EXECUTED', ?, ?)`,
+    ).run(
+      newId("dec"),
+      input.jobId,
+      generation,
+      input.findingId,
+      JSON.stringify({ reason: input.reason, sceneRowId: row.scene_row_id, sceneId: row.scene_key, assetId: row.active_asset_id }),
+      now(),
+    );
+    updateScene(db, row.scene_row_id, "PASS");
+    persistCounts(db, input.jobId);
+  });
+  appendEvent(db, {
+    jobId: input.jobId,
+    type: "decision.executed",
+    payload: { actor: "OWNER", action: "CONFIRM_ASR", sceneId: row.scene_key, generation },
+    actor: "OWNER",
+    generation,
+  });
+};
 
+type RepairResolution = "repaired" | "needs_input";
+
+type SwapHistory = { modelSwaps: number; sceneModelSwaps: number; tried: Set<string> };
+
+const swapHistory = (db: Db, jobId: string, sceneKey: string): SwapHistory => {
+  const rows = db
+    .prepare("SELECT actor, evidence_json FROM decisions WHERE job_id = ? AND action = 'USE_APPROVED_TAKE' AND outcome = 'EXECUTED'")
+    .all(jobId) as { actor: string; evidence_json: string }[];
+  const history: SwapHistory = { modelSwaps: 0, sceneModelSwaps: 0, tried: new Set() };
+  for (const row of rows) {
+    const evidence = JSON.parse(row.evidence_json) as { sceneId?: string; previousAssetId?: string | null };
+    if (row.actor === "MODEL") history.modelSwaps += 1;
+    if (evidence.sceneId !== sceneKey) continue;
+    if (row.actor === "MODEL") history.sceneModelSwaps += 1;
+    if (evidence.previousAssetId) history.tried.add(evidence.previousAssetId);
+  }
+  return history;
+};
+
+/**
+ * Repairs at most one scene per call. Every path either changes a take, which is
+ * bounded per scene and per job, or hands the production to the owner.
+ */
 const handleNarrationRepairs = async (deps: JobDeps, lease: Lease, failures: SceneVerdict[]): Promise<RepairResolution> => {
   const { db, config } = deps;
   const job = readJob(db, lease.jobId);
-  let repairedAny = false;
-  const blocked: { scene: SceneRow; code: string; message: string }[] = [];
+  const policy = briefPolicy(db, config, lease.jobId);
+  const blocked: { code: string; message: string }[] = [];
 
   for (const failure of failures) {
     if (failure.status !== "FAIL" || failure.findingId === null) continue;
     const scene = failure.sceneRow;
     const approved = JSON.parse(scene.approved_asset_ids_json) as string[];
-    const alternatives = approved.filter((id) => id !== scene.active_asset_id);
+    const history = swapHistory(db, lease.jobId, scene.scene_id);
+    // A take that already failed in this production is not worth trying again.
+    const alternatives = approved.filter((id) => id !== scene.active_asset_id && !history.tried.has(id));
+    const block = (code: string, message: string) => blocked.push({ code, message });
 
     if (alternatives.length === 0) {
       const blockedCode = failure.comparison?.reason === "NO_SPEECH" ? "NARRATION_MISSING" : "NO_APPROVED_TAKE";
-      const checkId = recordCheck(db, {
+      // The mismatch finding stays open for review; this records why no repair ran.
+      recordCheck(db, {
         jobId: lease.jobId,
         sceneId: scene.id,
         artifactKind: "narration",
@@ -1251,25 +1564,45 @@ const handleNarrationRepairs = async (deps: JobDeps, lease: Lease, failures: Sce
         type: "REPAIR_OPTIONS",
         status: "FAIL",
         config: {},
-        result: { approved, active: scene.active_asset_id, reason: failure.comparison?.reason ?? null },
+        result: { approved, active: scene.active_asset_id, tried: [...history.tried], reason: failure.comparison?.reason ?? null },
       });
-      recordFinding(db, {
-        checkId,
-        jobId: lease.jobId,
-        sceneId: scene.id,
-        code: blockedCode,
-        severity: "BLOCKING",
-        observed: `Only ${scene.active_asset_id ?? "no take"} is approved for binding ${scene.binding_key ?? "none"}. Heard: ${failure.transcript?.text ?? "nothing"}`,
-      });
-      blocked.push({
-        scene,
-        code: blockedCode,
-        message: `The narration for ${scene.label} does not match the approved script and no other approved take exists.`,
-      });
+      block(blockedCode, `The narration for ${scene.label} does not match the approved script and no untried approved take exists.`);
+      continue;
+    }
+
+    const suggestion = `A replacement take (${alternatives.join(", ")}) is approved; approve it to resume.`;
+    if (!policy.allowApprovedTakeSwap) {
+      block("APPROVAL_REQUIRED", `Narration for ${scene.label} differs from the approved script, and this brief does not allow an automatic take swap. ${suggestion}`);
+      continue;
+    }
+    if (history.sceneModelSwaps >= policy.maxRepairCycles || history.modelSwaps >= config.limits.maxJobRepairs) {
+      block("RETRY_EXHAUSTED", `The automatic repair limit was reached for ${scene.label}. ${suggestion}`);
+      continue;
+    }
+    if (policy.providerMode === "simulated") {
+      await recordModelUnavailable(deps, lease, failure.findingId, "Not called: this production uses simulated provider mode, which never contacts a model.");
+      block("OWNER_REVIEW_REQUIRED", `Narration for ${scene.label} differs from the approved script. No model is called in simulated mode. ${suggestion}`);
+      continue;
+    }
+    const refusedAt = modelPaymentRefusedAt(db);
+    if (refusedAt !== null) {
+      const detail = `Ollama refused with HTTP 402 (payment required) at ${refusedAt}. It is not asked again for an hour.`;
+      await recordModelUnavailable(deps, lease, failure.findingId, detail);
+      block("MODEL_UNAVAILABLE", `Narration for ${scene.label} differs from the approved script. ${detail} ${suggestion}`);
+      continue;
+    }
+    if (!deps.connectors.ollama.client) {
+      await recordModelUnavailable(deps, lease, failure.findingId, "No Ollama connector is authorized for this Sprite.");
+      block("MODEL_UNAVAILABLE", `Narration for ${scene.label} differs from the approved script. ${suggestion}`);
+      continue;
+    }
+    if (modelCallCount(db, lease.jobId) >= config.limits.maxModelCalls) {
+      block("MODEL_UNAVAILABLE", `The model call limit for this production was reached. ${suggestion}`);
       continue;
     }
 
     const allowed: RepairAction[] = ["USE_APPROVED_TAKE", "REQUEST_INPUT", "STOP_FAILED"];
+    const candidates = [...(scene.active_asset_id ? [scene.active_asset_id] : []), ...alternatives];
     const evidence: RepairEvidence = {
       jobId: lease.jobId,
       generation: job.generation,
@@ -1279,15 +1612,15 @@ const handleNarrationRepairs = async (deps: JobDeps, lease: Lease, failures: Sce
       sceneLabel: scene.label,
       bindingKey: scene.binding_key,
       activeAssetId: scene.active_asset_id,
-      approvedAssetIds: approved,
+      approvedAssetIds: candidates,
       expectedText: scene.expected_text,
       heardText: failure.transcript?.text ?? null,
       wer: failure.comparison?.wer ?? null,
       substitutions: failure.comparison?.substitutions ?? null,
       missingTerms: failure.comparison?.missingTerms ?? [],
       chunkIds: [],
-      remainingAttempts: config.limits.maxAttemptsPerChunk,
-      currentConcurrency: 1,
+      remainingAttempts: policy.maxRepairCycles - history.sceneModelSwaps,
+      currentConcurrency: config.limits.maxRenderConcurrency,
       logExcerpt: [`expected: ${scene.expected_text ?? ""}`, `heard: ${failure.transcript?.text ?? ""}`],
       allowedActions: allowed,
     };
@@ -1297,34 +1630,23 @@ const handleNarrationRepairs = async (deps: JobDeps, lease: Lease, failures: Sce
       failureId: failure.findingId,
       sceneId: scene.scene_id,
       bindingKey: scene.binding_key,
-      approvedAssetIds: approved,
+      approvedAssetIds: candidates,
       activeAssetId: scene.active_asset_id,
       chunkIds: [],
-      currentConcurrency: 1,
+      currentConcurrency: config.limits.maxRenderConcurrency,
       remainingAttempts: 0,
       allowedActions: allowed,
     };
 
-    if (!deps.connectors.ollama.client) {
-      await recordModelUnavailable(deps, lease, failure.findingId, "No Ollama connector is authorized for this Sprite.");
-      blocked.push({
-        scene,
-        code: "MODEL_UNAVAILABLE",
-        message: `Narration for ${scene.label} differs from the approved script. A replacement take (${alternatives.join(", ")}) is approved; approve it to resume.`,
-      });
-      continue;
-    }
-
-    const outcome = await proposeRepair(deps.connectors.ollama.client, config.model, evidence, context);
+    const outcome = await proposeRepair(deps.connectors.ollama.client, policy.model, evidence, context);
+    assertLease(db, lease);
     if (!outcome.ok) {
       await recordModelFailure(deps, lease, failure.findingId, outcome);
-      blocked.push({
-        scene,
-        code: "MODEL_UNAVAILABLE",
-        message: `Narration for ${scene.label} differs from the approved script. ${outcome.detail.slice(0, 240)}`,
-      });
+      block("MODEL_UNAVAILABLE", `Narration for ${scene.label} differs from the approved script. ${redact(outcome.detail).slice(0, 240)}`);
       continue;
     }
+    // The owner may have paused or cancelled while the model was thinking.
+    if (controlRequested(db, lease.jobId) !== null) return "repaired";
 
     const decisionId = newId("dec");
     db.prepare(
@@ -1337,7 +1659,12 @@ const handleNarrationRepairs = async (deps: JobDeps, lease: Lease, failures: Sce
       failure.findingId,
       JSON.stringify(outcome.proposal.decision),
       outcome.proposal.decision.action,
-      JSON.stringify({ model: outcome.proposal.model, attempts: outcome.proposal.attempts }),
+      JSON.stringify({
+        model: outcome.proposal.model,
+        attempts: outcome.proposal.attempts,
+        sceneId: scene.scene_id,
+        previousAssetId: scene.active_asset_id,
+      }),
       now(),
     );
     appendEvent(db, {
@@ -1350,16 +1677,12 @@ const handleNarrationRepairs = async (deps: JobDeps, lease: Lease, failures: Sce
 
     if (outcome.proposal.decision.action !== "USE_APPROVED_TAKE") {
       db.prepare("UPDATE decisions SET outcome = 'NEEDS_INPUT' WHERE id = ?").run(decisionId);
-      blocked.push({
-        scene,
-        code: "TRANSCRIPT_UNCERTAIN",
-        message: `The model chose ${outcome.proposal.decision.action}: ${outcome.proposal.decision.summary}`,
-      });
+      block("TRANSCRIPT_UNCERTAIN", `The model chose ${outcome.proposal.decision.action}: ${outcome.proposal.decision.summary}`);
       continue;
     }
 
     const assetId = String(outcome.proposal.decision.args.assetId);
-    applyTakeSwap(deps, lease, scene.id, assetId);
+    swapTake(db, config, lease.jobId, scene.id, assetId, () => assertLease(db, lease));
     db.prepare("UPDATE decisions SET outcome = 'EXECUTED' WHERE id = ?").run(decisionId);
     appendEvent(db, {
       jobId: lease.jobId,
@@ -1368,11 +1691,8 @@ const handleNarrationRepairs = async (deps: JobDeps, lease: Lease, failures: Sce
       actor: "POLICY",
       generation: job.generation + 1,
     });
-    repairedAny = true;
-    break;
+    return "repaired";
   }
-
-  if (repairedAny) return "repaired";
 
   const first = blocked[0];
   setState(deps, lease, "NEEDS_INPUT", {
@@ -1429,9 +1749,17 @@ const recordModelFailure = async (
 const assembleAndDeliver = async (deps: JobDeps, lease: Lease): Promise<void> => {
   const { db, config, blobs } = deps;
   const job = assertLease(db, lease);
+  if (honourControl(deps, lease) !== "continue") return;
   const { manifest, manifestHash, projectName } = manifestOf(db, lease.jobId);
+  const policy = briefPolicy(db, config, lease.jobId);
   const dirs = directories(config.dataDir);
   const deliveryDir = join(dirs.deliveries, lease.jobId);
+
+  const lowDisk = await diskProblem(config);
+  if (lowDisk) {
+    stopForDisk(deps, lease, lowDisk);
+    return;
+  }
   await mkdir(deliveryDir, { recursive: true });
 
   setState(deps, lease, "ASSEMBLING", { phase: "assembly" });
@@ -1439,7 +1767,8 @@ const assembleAndDeliver = async (deps: JobDeps, lease: Lease): Promise<void> =>
   const missing = chunks.filter((chunk) => chunk.state !== "COMMITTED");
   if (missing.length > 0) throw new Error(`${missing.length} chunks are not committed; refusing to assemble.`);
   const orderedPaths = chunks.map((chunk) => blobs.pathFor(chunk.blob_sha256!));
-  const outputPath = join(deliveryDir, `${manifest.name.replace(/[^a-zA-Z0-9_-]+/g, "-")}.mp4`);
+  const outputName = `${manifest.name.replace(/[^a-zA-Z0-9_-]+/g, "-")}.mp4`;
+  const outputPath = join(deliveryDir, outputName);
   const assembly = await assembleChunks(orderedPaths, outputPath, {
     ...config,
     fps: manifest.fps,
@@ -1456,12 +1785,14 @@ const assembleAndDeliver = async (deps: JobDeps, lease: Lease): Promise<void> =>
   });
 
   setState(deps, lease, "FINAL_VERIFYING", { phase: "final_verification" });
+  // Everything open refers to an earlier export or an earlier attempt.
+  supersedeFindings(db, lease.jobId);
   const checks: ReportCheck[] = [];
   const probe = await probeMedia(outputPath, config);
   const decode = await decodeCheck(outputPath, config);
   const frameOk = probe.video?.frameCount === manifest.durationFrames;
   const sizeOk = probe.video?.width === manifest.width && probe.video?.height === manifest.height;
-  const fpsOk = probe.video?.fpsValue !== null && Math.abs((probe.video?.fpsValue ?? 0) - manifest.fps) < 0.01;
+  const fpsOk = probe.video !== null && Math.abs((probe.video.fpsValue ?? 0) - manifest.fps) < 0.01;
   const audioOk = probe.audio !== null;
   const durationTolerance = 1 / manifest.fps + 0.1;
   const durationOk =
@@ -1497,19 +1828,59 @@ const assembleAndDeliver = async (deps: JobDeps, lease: Lease): Promise<void> =>
     observed: { duration: probe.format.durationSeconds },
   });
 
-  const events = await detectMediaEvents(outputPath, config);
-  const intentionalSilence = manifest.scenes.flatMap((scene) =>
-    (scene.intentionalSilenceRanges ?? []).map(([start, end]) => ({
-      startMs: Math.round((start / manifest.fps) * 1000),
-      endMs: Math.round((end / manifest.fps) * 1000),
-    })),
-  );
-  const intentionalBlack = manifest.scenes.flatMap((scene) =>
-    (scene.intentionalBlackRanges ?? []).map(([start, end]) => ({
-      startMs: Math.round((start / manifest.fps) * 1000),
-      endMs: Math.round((end / manifest.fps) * 1000),
-    })),
-  );
+  const finalBlob = await blobs.putFile(outputPath);
+  const persistChecks = (): Map<string, string> =>
+    new Map(
+      checks.map((check) => [
+        check.type,
+        recordCheck(db, {
+          jobId: lease.jobId,
+          sceneId: null,
+          artifactKind: "final_export",
+          artifactSha256: finalBlob.sha256,
+          generation: job.generation,
+          type: check.type,
+          status: check.status as "PASS" | "WARN" | "FAIL" | "UNCERTAIN",
+          config: { scope: check.scope },
+          result: { detail: check.detail, observed: check.observed },
+        }),
+      ]),
+    );
+
+  // A structurally broken export is not worth a transcription call.
+  const broken = checks.filter((check) => check.status === "FAIL");
+  if (broken.length > 0) {
+    fenced(db, lease, () => {
+      const checkIds = persistChecks();
+      for (const check of broken) {
+        recordFinding(db, {
+          checkId: checkIds.get(check.type)!,
+          jobId: lease.jobId,
+          sceneId: null,
+          code: "FINAL_MEDIA_INVALID",
+          severity: "BLOCKING",
+          observed: `${check.type}: ${check.detail}`,
+        });
+      }
+    });
+    setState(deps, lease, "NEEDS_INPUT", {
+      phase: "final_verification_failed",
+      failureCode: "ARTIFACT_INVALID",
+      failureMessage: `The assembled export failed ${broken.map((check) => check.type).join(", ")}.`,
+    });
+    return;
+  }
+
+  const events = await detectMediaEvents(outputPath, config, probe.format.durationSeconds);
+  const declaredRanges = (field: "intentionalSilenceRanges" | "intentionalBlackRanges") =>
+    manifest.scenes.flatMap((scene) =>
+      (scene[field] ?? []).map(([start, end]) => ({
+        startMs: Math.round((start / manifest.fps) * 1000),
+        endMs: Math.round((end / manifest.fps) * 1000),
+      })),
+    );
+  const intentionalSilence = declaredRanges("intentionalSilenceRanges");
+  const intentionalBlack = declaredRanges("intentionalBlackRanges");
   const overlaps = (ms: number, ranges: { startMs: number; endMs: number }[]) =>
     ranges.some((range) => ms >= range.startMs - 50 && ms <= range.endMs + 50);
   const unexpectedSilence = events.silence.filter((interval) => !overlaps(interval.startMs, intentionalSilence));
@@ -1555,125 +1926,138 @@ const assembleAndDeliver = async (deps: JobDeps, lease: Lease): Promise<void> =>
     detail: `integrated ${events.loudness.integratedLufs ?? "n/a"} LUFS, true peak ${events.loudness.truePeakDb ?? "n/a"} dBFS (advisory target -16 LUFS ±2)`,
     observed: events.loudness,
   });
-
-  const finalChecksPass = checks.every((check) => check.status === "PASS" || check.status === "WARN");
+  fenced(db, lease, persistChecks);
 
   // Final narration pass on the delivered audio itself.
-  const speechPath = join(deliveryDir, "final-speech.wav");
-  await extractSpeechAudio(outputPath, speechPath, config);
-  const sceneReports: ReportScene[] = [];
-  let fullWordList: HeardWord[] = [];
-  const client = deps.connectors.assemblyai.client;
-
-  if (!client) {
-    for (const check of checks) {
-      db.prepare(
-        `INSERT INTO checks (id, job_id, scene_id, artifact_kind, artifact_sha256, generation, type, status, config_json, result_json, elapsed_ms, created_at)
-         VALUES (?,?, NULL, 'final_export', NULL, ?, ?, ?, '{}', ?, NULL, ?)`,
-      ).run(newId("chk"), lease.jobId, job.generation, check.type, check.status, JSON.stringify(check.observed), now());
-    }
+  const unverified = (code: string, failureCode: string, detail: string): void => {
+    fenced(db, lease, () => {
+      const checkId = recordCheck(db, {
+        jobId: lease.jobId,
+        sceneId: null,
+        artifactKind: "final_export",
+        artifactSha256: finalBlob.sha256,
+        generation: job.generation,
+        type: "FINAL_NARRATION",
+        status: "UNCERTAIN",
+        config: { models: policy.sttModels },
+        result: { detail },
+      });
+      recordFinding(db, { checkId, jobId: lease.jobId, sceneId: null, code, severity: "BLOCKING", observed: detail.slice(0, 900) });
+    });
     setState(deps, lease, "NEEDS_INPUT", {
       phase: "final_narration_unverified",
-      failureCode: "CONNECTOR_UNAVAILABLE",
-      failureMessage: "The export is assembled but final narration could not be transcribed because no AssemblyAI transport is configured.",
+      failureCode,
+      failureMessage: `The export is assembled but final narration could not be checked: ${redact(detail).slice(0, 300)}`,
     });
+  };
+
+  const simulated = policy.providerMode === "simulated";
+  if (!simulated && !deps.connectors.assemblyai.client) {
+    unverified("CONNECTOR_UNAVAILABLE", "CONNECTOR_UNAVAILABLE", deps.connectors.assemblyai.status.detail);
     return;
   }
-
-  const finalCallId = newId("pc");
+  const speech = await extractSpeechAudio(outputPath, join(deliveryDir, "final-speech.wav"), config);
   let finalTranscript: TranscriptionResult;
   try {
-    finalTranscript = await transcribeAudioFile(client, speechPath, { models: config.sttModels });
-  } catch (error) {
-    setState(deps, lease, "NEEDS_INPUT", {
-      phase: "final_narration_unverified",
-      failureCode: classifyProviderFailure(error) === "UNAUTHORIZED" ? "CONNECTOR_UNAVAILABLE" : "TRANSCRIPT_UNCERTAIN",
-      failureMessage: `The export is assembled but final transcription failed: ${describeGatewayError(error).slice(0, 300)}`,
+    finalTranscript = await transcribeRecorded(deps, lease, {
+      audio: speech,
+      sceneRowId: null,
+      operation: "transcribe_final",
+      models: policy.sttModels,
     });
+  } catch (error) {
+    if (error instanceof LeaseLostError) throw error;
+    unverified(
+      "TRANSCRIPT_FAILED",
+      classifyProviderFailure(error) === "UNAUTHORIZED" ? "CONNECTOR_UNAVAILABLE" : "TRANSCRIPT_UNCERTAIN",
+      describeGatewayError(error),
+    );
     return;
   }
-  fullWordList = finalTranscript.words;
-  db.prepare(
-    "INSERT INTO usage_ledger (id, job_id, provider_call_id, metric, quantity_int, unit, status, source, recorded_at) VALUES (?,?,?,?,?,'seconds','ACTUAL','assemblyai',?)",
-  ).run(newId("use"), lease.jobId, finalCallId, "transcribed_seconds", Math.round(finalTranscript.audioDurationSeconds ?? 0), now());
 
-  let blocking = !finalChecksPass;
-  for (const sceneRow of sceneRows(db, lease.jobId)) {
-    if (!sceneRow.expected_text) {
-      sceneReports.push({
+  const sceneReports: ReportScene[] = [];
+  const narrationFailures: ReportScene[] = [];
+  fenced(db, lease, () => {
+    for (const sceneRow of sceneRows(db, lease.jobId)) {
+      const base = {
         sceneId: sceneRow.scene_id,
         label: sceneRow.label,
         startFrame: sceneRow.start_frame,
         endFrame: sceneRow.end_frame,
         bindingKey: sceneRow.binding_key,
         activeAssetId: sceneRow.active_asset_id,
-        expectedText: null,
-        heardText: null,
-        wer: null,
-        status: "PENDING",
-        diff: null,
+      };
+      if (!sceneRow.expected_text) {
+        sceneReports.push({ ...base, expectedText: null, heardText: null, wer: null, status: "NOT_APPLICABLE", diff: null });
+        continue;
+      }
+      const sceneStartMs = (sceneRow.start_frame / manifest.fps) * 1000;
+      const sceneEndMs = (sceneRow.end_frame / manifest.fps) * 1000;
+      // Each word belongs to exactly one scene, so a neighbour's speech can
+      // neither count against this line nor satisfy it.
+      const sceneWords = finalTranscript.words.filter((word) => {
+        const middle = (word.start + word.end) / 2;
+        return middle >= sceneStartMs && middle < sceneEndMs;
       });
-      continue;
-    }
-    const sceneStartMs = (sceneRow.start_frame / manifest.fps) * 1000;
-    const sceneEndMs = (sceneRow.end_frame / manifest.fps) * 1000;
-    const sceneWords = finalTranscript.words.filter(
-      (word) => word.end >= sceneStartMs - 200 && word.start <= sceneEndMs + 200,
-    );
-    const comparison = compareNarration(sceneRow.expected_text, sceneWords, {
-      criticalTerms: extractCriticalTerms(sceneRow.expected_text),
-    });
-    const heard = sceneWords.map((word) => word.text).join(" ");
-    if (comparison.status === "FAIL") blocking = true;
-    sceneReports.push({
-      sceneId: sceneRow.scene_id,
-      label: sceneRow.label,
-      startFrame: sceneRow.start_frame,
-      endFrame: sceneRow.end_frame,
-      bindingKey: sceneRow.binding_key,
-      activeAssetId: sceneRow.active_asset_id,
-      expectedText: sceneRow.expected_text,
-      heardText: heard,
-      wer: comparison.wer,
-      status: comparison.status,
-      diff: diffForDisplay(comparison),
-    });
-    const checkId = recordCheck(db, {
-      jobId: lease.jobId,
-      sceneId: sceneRow.id,
-      artifactKind: "final_export",
-      artifactSha256: null,
-      generation: job.generation,
-      type: "FINAL_NARRATION",
-      status: comparison.status,
-      config: { window: [sceneStartMs, sceneEndMs], models: config.sttModels },
-      result: { wer: comparison.wer, heard, expected: sceneRow.expected_text, reason: comparison.reason },
-    });
-    if (comparison.status === "FAIL") {
-      recordFinding(db, {
-        checkId,
+      const comparison = compareNarration(sceneRow.expected_text, sceneWords, {
+        criticalTerms: extractCriticalTerms(sceneRow.expected_text, policy.glossary),
+      });
+      const heard = sceneWords.map((word) => word.text).join(" ");
+      const status =
+        comparison.status === "UNCERTAIN" && ownerConfirmed(db, lease.jobId, sceneRow.id, sceneRow.active_asset_id)
+          ? "HUMAN_CONFIRMED"
+          : simulated && comparison.status === "PASS"
+            ? "SIMULATED"
+            : comparison.status;
+      const report: ReportScene = {
+        ...base,
+        expectedText: sceneRow.expected_text,
+        heardText: heard,
+        wer: comparison.wer,
+        status,
+        diff: diffForDisplay(comparison),
+      };
+      sceneReports.push(report);
+      const checkId = recordCheck(db, {
         jobId: lease.jobId,
         sceneId: sceneRow.id,
-        code: "FINAL_NARRATION_MISMATCH",
-        severity: "BLOCKING",
-        startMs: Math.round(sceneStartMs),
-        endMs: Math.round(sceneEndMs),
-        expected: sceneRow.expected_text,
-        observed: heard,
-        confidence: comparison.meanConfidence,
-        evidence: { wer: comparison.wer, diff: diffForDisplay(comparison), transcriptId: finalTranscript.transcriptId },
+        artifactKind: "final_export",
+        artifactSha256: finalBlob.sha256,
+        generation: job.generation,
+        type: "FINAL_NARRATION",
+        status: status === "HUMAN_CONFIRMED" || status === "SIMULATED" ? "WARN" : status,
+        config: { window: [sceneStartMs, sceneEndMs], models: policy.sttModels, simulated },
+        result: { wer: comparison.wer, heard, expected: sceneRow.expected_text, reason: comparison.reason, verdict: status },
       });
+      if (status === "FAIL" || status === "UNCERTAIN") {
+        narrationFailures.push(report);
+        recordFinding(db, {
+          checkId,
+          jobId: lease.jobId,
+          sceneId: sceneRow.id,
+          code: status === "FAIL" ? "FINAL_NARRATION_MISMATCH" : "FINAL_NARRATION_UNCERTAIN",
+          severity: "BLOCKING",
+          startMs: Math.round(sceneStartMs),
+          endMs: Math.round(sceneEndMs),
+          expected: sceneRow.expected_text,
+          observed: heard,
+          confidence: comparison.meanConfidence,
+          evidence: { wer: comparison.wer, diff: diffForDisplay(comparison), transcriptId: finalTranscript.transcriptId },
+        });
+      }
     }
-  }
+  });
+  const blocking = narrationFailures.length > 0;
+  const humanConfirmed = sceneReports.filter((scene) => scene.status === "HUMAN_CONFIRMED");
 
-  const srt = buildSrt(fullWordList);
-  const vtt = buildVtt(fullWordList);
+  const srt = buildSrt(finalTranscript.words);
+  const vtt = buildVtt(finalTranscript.words, simulated ? SIMULATED_NOTICE : undefined);
   const srtSha = sha256(srt);
   const vttSha = sha256(vtt);
-  const finalBlob = await blobs.putFile(outputPath);
 
   const report: VerificationReport = {
     schemaVersion: 1,
+    providerMode: policy.providerMode,
     jobId: lease.jobId,
     projectName,
     sourceHash: manifestHash,
@@ -1686,12 +2070,18 @@ const assembleAndDeliver = async (deps: JobDeps, lease: Lease): Promise<void> =>
       "full decode of video and audio with -xerror",
       "resolution, frame rate, container duration",
       "silence, black, freeze and loudness (advisory thresholds recorded)",
-      "narration transcribed from the delivered audio and aligned per scene",
-      "captions generated from transcript word timings",
+      simulated
+        ? "narration comparison run against a simulated transcript (the audio was not listened to)"
+        : "narration transcribed from the delivered audio and aligned per scene",
+      simulated ? "captions generated from the simulated transcript with approximate timings" : "captions generated from transcript word timings",
     ],
     limitations: [
+      ...(simulated ? [SIMULATED_NOTICE] : []),
       "Narration checks confirm words against the approved script; they do not judge delivery quality or intent.",
       "Black, freeze and loudness checks are advisory against recorded thresholds, not universal broadcast standards.",
+      ...(humanConfirmed.length > 0
+        ? [`The owner confirmed uncertain narration by listening for: ${humanConfirmed.map((scene) => scene.label).join(", ")}. This is not a machine pass.`]
+        : []),
       "Off-Sprite backup is not configured on this deployment, so recovery is limited to this Sprite's disk.",
     ],
     output: {
@@ -1712,7 +2102,7 @@ const assembleAndDeliver = async (deps: JobDeps, lease: Lease): Promise<void> =>
         .filter((scene) => scene.expectedText !== null)
         .map<ReportCheck>((scene) => ({
           type: `NARRATION_${scene.sceneId.toUpperCase()}`,
-          status: scene.status === "PENDING" ? "UNCERTAIN" : scene.status,
+          status: scene.status as ReportCheck["status"],
           scope: scene.label,
           detail: `WER ${scene.wer?.toFixed(3) ?? "n/a"} against the approved script`,
           observed: { expected: scene.expectedText, heard: scene.heardText },
@@ -1751,25 +2141,36 @@ const assembleAndDeliver = async (deps: JobDeps, lease: Lease): Promise<void> =>
     captions: { srtSha256: srtSha, vttSha256: vttSha, cues: (srt.match(/-->/g) ?? []).length },
     toolchain: {
       node: process.version,
-      remotion: "4.0.547",
+      remotion: REMOTION_VERSION,
       adapter: ADAPTER_VERSION,
-      sttModels: config.sttModels.join(","),
-      model: config.model,
+      sttModels: simulated ? SIMULATED_MODEL : policy.sttModels.join(","),
+      model: simulated ? "not called" : policy.model,
     },
   };
+  // One serialisation is both hashed and stored, so the recorded sha256 always
+  // describes the exact bytes of the report artifact.
+  const reportJson = JSON.stringify(report, null, 2);
+  const reportSha = sha256(reportJson);
+  const reportBlob = await blobs.putText(reportSha, reportJson);
 
   if (blocking) {
-    const blockedReportJson = JSON.stringify(report, null, 2);
-    const reportSha = sha256(blockedReportJson);
-    await blobs.putText(reportSha, blockedReportJson);
+    fenced(db, lease, () => {
+      registerBlob(db, reportBlob, "application/json");
+      db.prepare(
+        `INSERT INTO artifacts (id, job_id, chunk_id, blob_sha256, kind, generation, verification_status, metadata_json, created_at)
+         VALUES (?,?, NULL, ?, 'blocked_report', ?, 'BLOCKED', NULL, ?)`,
+      ).run(newId("art"), lease.jobId, reportSha, job.generation, now());
+    });
+    const mismatch = narrationFailures.some((scene) => scene.status === "FAIL");
     setState(deps, lease, "NEEDS_INPUT", {
       phase: "final_verification_failed",
-      failureCode: "TRANSCRIPT_UNCERTAIN",
-      failureMessage: "The assembled export did not pass every required check. Review the findings.",
+      failureCode: mismatch ? "NARRATION_MISMATCH" : "TRANSCRIPT_UNCERTAIN",
+      failureMessage: `The assembled export did not pass narration verification for ${narrationFailures.map((scene) => scene.label).join(", ")}.`,
     });
     return;
   }
 
+  if (honourControl(deps, lease) !== "continue") return;
   setState(deps, lease, "BACKING_UP", { phase: "backup" });
   const backupDir = join(dirs.backup, lease.jobId);
   await mkdir(backupDir, { recursive: true });
@@ -1779,20 +2180,25 @@ const assembleAndDeliver = async (deps: JobDeps, lease: Lease): Promise<void> =>
   await writeFile(vttPath, vtt, "utf8");
   const srtBlob = await blobs.putFile(srtPath);
   const vttBlob = await blobs.putFile(vttPath);
-  // One serialisation is both hashed and stored, so the recorded sha256 always
-  // describes the exact bytes of the report artifact.
-  const reportJson = JSON.stringify(report, null, 2);
-  const reportSha = sha256(reportJson);
-  const reportJsonPath = join(deliveryDir, "report.json");
-  await blobs.putText(reportSha, reportJson);
-  await writeFile(reportJsonPath, reportJson, "utf8");
-  const htmlPath = join(deliveryDir, "report.html");
-  await writeFile(htmlPath, renderReportHtml(report), "utf8");
+  await writeFile(join(deliveryDir, "report.json"), reportJson, "utf8");
+  await writeFile(join(deliveryDir, "report.html"), renderReportHtml(report), "utf8");
+  const checksums = [
+    `${finalBlob.sha256}  ${outputName}`,
+    `${srtBlob.sha256}  captions.srt`,
+    `${vttBlob.sha256}  captions.vtt`,
+    `${reportSha}  report.json`,
+    "",
+  ].join("\n");
+  const checksumsSha = sha256(checksums);
+  const checksumsBlob = await blobs.putText(checksumsSha, checksums);
+  await writeFile(join(deliveryDir, "checksums.sha256"), checksums, "utf8");
 
   const blobHashes = db
     .prepare("SELECT DISTINCT sha256 FROM blobs WHERE workspace_id = 'ws_owner'")
     .all() as { sha256: string }[];
   const snapshotPath = join(backupDir, "nightcut.sqlite");
+  // VACUUM INTO refuses to overwrite, and a resumed backup finds the old file.
+  await rm(snapshotPath, { force: true });
   db.exec(`VACUUM INTO '${snapshotPath.replace(/'/g, "''")}'`);
   const manifestRecord = {
     jobId: lease.jobId,
@@ -1808,34 +2214,41 @@ const assembleAndDeliver = async (deps: JobDeps, lease: Lease): Promise<void> =>
   };
   const backupManifestHash = sha256(JSON.stringify(manifestRecord));
   await writeFile(join(backupDir, "manifest.json"), JSON.stringify(manifestRecord, null, 2), "utf8");
-  const backupId = newId("bkp");
-  db.prepare(
-    `INSERT INTO backups (id, job_id, target, manifest_blob_sha256, manifest_hash, object_count, state, verified_at, created_at)
-     VALUES (?,?, 'local', ?, ?, ?, 'LOCAL_ONLY', ?, ?)`,
-  ).run(backupId, lease.jobId, null, backupManifestHash, blobHashes.length, now(), now());
 
+  const backupId = newId("bkp");
   const deliveryId = newId("dlv");
   const deliveryManifest = {
     deliveryId,
+    providerMode: policy.providerMode,
     jobId: lease.jobId,
     generation: job.generation,
-    output: { sha256: finalBlob.sha256, bytes: finalBlob.bytes, name: `${manifest.name}.mp4` },
+    output: { sha256: finalBlob.sha256, bytes: finalBlob.bytes, name: outputName },
     report: { sha256: reportSha },
-    captions: { srt: srtSha, vtt: vttSha, cues: report.captions.cues },
+    captions: { srt: srtBlob.sha256, vtt: vttBlob.sha256, cues: report.captions.cues },
+    checksums: checksumsSha,
     backup: { id: backupId, state: "LOCAL_ONLY", manifestHash: backupManifestHash },
     verifiedAt: now(),
-    checks: checks.map((check) => ({ type: check.type, status: check.status })),
+    checks: report.checks.map((check) => ({ type: check.type, status: check.status })),
   };
-  db.prepare(
-    `INSERT INTO artifacts (id, job_id, chunk_id, blob_sha256, kind, generation, verification_status, metadata_json, created_at)
-     VALUES (?,?, NULL, ?, 'final_export', ?, 'VERIFIED', ?, ?)`,
-  ).run(newId("art"), lease.jobId, finalBlob.sha256, job.generation, JSON.stringify({ deliveryId }), now());
-  db.prepare(
-    `INSERT INTO artifacts (id, job_id, chunk_id, blob_sha256, kind, generation, verification_status, metadata_json, created_at)
-     VALUES (?,?, NULL, ?, 'report', ?, 'VERIFIED', ?, ?)`,
-  ).run(newId("art"), lease.jobId, reportSha, job.generation, JSON.stringify({ deliveryId }), now());
 
-  immediate(db, () => {
+  // The delivery, its downloadable files and the DELIVERED state commit together.
+  const delivered = fenced(db, lease, () => {
+    if (controlRequested(db, lease.jobId) === "cancel") return false;
+    registerBlob(db, finalBlob, "video/mp4");
+    registerBlob(db, srtBlob, "application/x-subrip");
+    registerBlob(db, vttBlob, "text/vtt");
+    registerBlob(db, reportBlob, "application/json");
+    registerBlob(db, checksumsBlob, "text/plain; charset=utf-8");
+    db.prepare(
+      `INSERT INTO backups (id, job_id, target, manifest_blob_sha256, manifest_hash, object_count, state, verified_at, created_at)
+       VALUES (?,?, 'local', ?, ?, ?, 'LOCAL_ONLY', ?, ?)`,
+    ).run(backupId, lease.jobId, null, backupManifestHash, blobHashes.length, now(), now());
+    for (const [kind, hash] of [["final_export", finalBlob.sha256], ["report", reportSha]] as const) {
+      db.prepare(
+        `INSERT INTO artifacts (id, job_id, chunk_id, blob_sha256, kind, generation, verification_status, metadata_json, created_at)
+         VALUES (?,?, NULL, ?, ?, ?, 'VERIFIED', ?, ?)`,
+      ).run(newId("art"), lease.jobId, hash, kind, job.generation, JSON.stringify({ deliveryId }), now());
+    }
     db.prepare(
       `INSERT INTO deliveries (id, job_id, generation, final_blob_sha256, report_blob_sha256, srt_blob_sha256,
          vtt_blob_sha256, manifest_json, verified_at, backup_id, availability, created_at)
@@ -1853,16 +2266,18 @@ const assembleAndDeliver = async (deps: JobDeps, lease: Lease): Promise<void> =>
       backupId,
       now(),
     );
+    db.prepare("UPDATE jobs SET desired_control = NULL WHERE id = ?").run(lease.jobId);
+    setState(deps, lease, "DELIVERED", { phase: "delivered", terminal: true });
+    appendEvent(db, {
+      jobId: lease.jobId,
+      type: "delivery.ready",
+      payload: { deliveryId, sha256: finalBlob.sha256, bytes: finalBlob.bytes },
+      actor: "WORKER",
+      generation: job.generation,
+    });
+    return true;
   });
-
-  setState(deps, lease, "DELIVERED", { phase: "delivered", terminal: true });
-  appendEvent(db, {
-    jobId: lease.jobId,
-    type: "delivery.ready",
-    payload: { deliveryId, sha256: finalBlob.sha256, bytes: finalBlob.bytes },
-    actor: "WORKER",
-    generation: job.generation,
-  });
+  if (!delivered) honourControl(deps, lease);
 };
 
 export const runJob = async (deps: JobDeps, lease: Lease): Promise<void> => {
@@ -1871,20 +2286,38 @@ export const runJob = async (deps: JobDeps, lease: Lease): Promise<void> => {
     assertLease(db, lease);
     const job = readJob(db, lease.jobId);
     if (job.state === "DELIVERED" || job.state === "CANCELLED") return;
+    if (honourControl(deps, lease) !== "continue") return;
 
+    db.prepare("UPDATE jobs SET started_at = COALESCE(started_at, ?) WHERE id = ?").run(now(), lease.jobId);
     setState(deps, lease, "PREPARING", { phase: "planning" });
     planJob(deps, lease);
     setState(deps, lease, "RENDERING", { phase: "scene_rendering" });
 
     const renderOutcome = await renderChunks(deps, lease);
     if (renderOutcome !== "continue") return;
+    const spent = renderBudget(db, config, lease.jobId);
+    if (spent.usedSeconds >= spent.limitSeconds) {
+      stopForRenderBudget(deps, lease, spent.usedSeconds, spent.limitSeconds);
+      return;
+    }
 
     setState(deps, lease, "VERIFYING", { phase: "narration_verification" });
-    let repairsApplied = 0;
+    // Terminates because each pass either breaks, returns, or consumes one of the
+    // bounded take swaps.
     for (;;) {
-      if (!stillActive(db, lease)) return;
+      if (honourControl(deps, lease) !== "continue") return;
       const verdicts = await verifyAllScenes(deps, lease);
-      if (!stillActive(db, lease)) return;
+      if (honourControl(deps, lease) !== "continue") return;
+
+      const unreachable = verdicts.find((verdict) => verdict.unavailable)?.unavailable;
+      if (unreachable) {
+        setState(deps, lease, "NEEDS_INPUT", {
+          phase: "narration_unverified",
+          failureCode: unreachable.code,
+          failureMessage: unreachable.message,
+        });
+        return;
+      }
       const failures = verdicts.filter((verdict) => verdict.status === "FAIL");
       const uncertain = verdicts.filter((verdict) => verdict.status === "UNCERTAIN");
       if (failures.length === 0 && uncertain.length === 0) break;
@@ -1899,16 +2332,6 @@ export const runJob = async (deps: JobDeps, lease: Lease): Promise<void> => {
         return;
       }
 
-      repairsApplied += 1;
-      if (repairsApplied > config.limits.maxRepairCycles) {
-        setState(deps, lease, "NEEDS_INPUT", {
-          phase: "repair_exhausted",
-          failureCode: "RETRY_EXHAUSTED",
-          failureMessage: `Repair cycles for generation ${job.generation} are exhausted.`,
-        });
-        return;
-      }
-
       setState(deps, lease, "REPAIRING", { phase: "narration_repair" });
       const resolution = await handleNarrationRepairs(deps, lease, failures);
       if (resolution !== "repaired") return;
@@ -1918,7 +2341,7 @@ export const runJob = async (deps: JobDeps, lease: Lease): Promise<void> => {
       setState(deps, lease, "VERIFYING", { phase: "reverify_after_repair" });
     }
 
-    if (!stillActive(db, lease)) return;
+    if (honourControl(deps, lease) !== "continue") return;
     await assembleAndDeliver(deps, lease);
   } catch (error) {
     if (error instanceof LeaseLostError) {
@@ -1930,12 +2353,20 @@ export const runJob = async (deps: JobDeps, lease: Lease): Promise<void> => {
     try {
       const state = readJob(db, lease.jobId).state;
       if (state !== "DELIVERED" && state !== "CANCELLED") {
-        setState(deps, lease, "FAILED", {
-          phase: "unhandled",
-          failureCode: "INTERNAL",
-          failureMessage: detail.slice(0, 600),
-          terminal: true,
+        fenced(db, lease, () => {
+          db.prepare("UPDATE attempts SET state='FAILED', ended_at=?, failure_code='INTERNAL' WHERE job_id=? AND state='RUNNING'").run(now(), lease.jobId);
+          db.prepare("UPDATE chunks SET state='PENDING', updated_at=? WHERE job_id=? AND state='RUNNING'").run(now(), lease.jobId);
         });
+        // A full disk is the owner's to fix and the production can then resume.
+        if (/ENOSPC|no space left/i.test(detail)) stopForDisk(deps, lease, redact(detail).slice(0, 600));
+        else {
+          setState(deps, lease, "FAILED", {
+            phase: "unhandled",
+            failureCode: "INTERNAL",
+            failureMessage: redact(detail).slice(0, 600),
+            terminal: true,
+          });
+        }
       }
     } catch {
       /* lease already gone; nothing to write */

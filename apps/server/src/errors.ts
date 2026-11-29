@@ -30,7 +30,7 @@ export const ERROR_COPY: Record<ErrorCode, { message: string; action: string }> 
   UNSUPPORTED_PROJECT: { message: "Register a compatible Remotion project.", action: "Check the supported manifest format in the docs." },
   ASSET_MISSING: { message: "Add the missing asset and validate again.", action: "Upload the asset listed in the validation report." },
   CONNECTOR_UNAVAILABLE: { message: "Reconnect the service in Fly.io.", action: "Open Settings, then Connections, and run the connection test." },
-  BUDGET_EXCEEDED: { message: "Production paused: the approved budget has been reached.", action: "Raise the cap in a new brief to continue." },
+  BUDGET_EXCEEDED: { message: "Production stopped: the render budget frozen in its brief was reached.", action: "Start a new brief with a higher render-minute cap." },
   DISK_LOW: { message: "Free storage before continuing.", action: "Remove old attempts or deliveries, then retry." },
   TRANSCRIPT_UNCERTAIN: { message: "The spoken take could not be confirmed. Review this section.", action: "Listen to the take and decide in Review." },
   NO_APPROVED_TAKE: { message: "Choose an approved replacement.", action: "Approve a take for this scene or start a new brief." },
@@ -108,7 +108,7 @@ export const describeGatewayError = (error: unknown): string => {
     const status = error.status ?? "no response";
     const body = (error.bodyText ?? "").replace(/\s+/g, " ").slice(0, 240);
     if (error.status === 402) {
-      return `OLLAMA_PAYMENT_REQUIRED (HTTP 402): the Ollama account has no usage credits or plan. Provider said: ${body}`;
+      return `${error.provider.toUpperCase()}_PAYMENT_REQUIRED (HTTP 402): the ${error.provider} account has no usage credits or plan. Provider said: ${body}`;
     }
     if (error.status === 401 || error.status === 403) {
       return `CONNECTOR_UNAVAILABLE (HTTP ${String(status)}): ${error.provider} rejected the call. ${body}`;
@@ -121,6 +121,15 @@ export const describeGatewayError = (error: unknown): string => {
   if (error instanceof Error) return error.message;
   return String(error);
 };
+
+/**
+ * Strips credentials and host directory paths from diagnostic text before it is
+ * sent to a model, stored as an error or shown in the browser.
+ */
+export const redact = (text: string): string =>
+  text
+    .replace(/((?:authorization|api[_-]?key|token|password|secret)["']?\s*[:=]\s*)(?:bearer\s+)?[^\s"',;]+/gi, "$1[redacted]")
+    .replace(/(^|[\s'"(=])(?:[A-Za-z]:)?(?:[\\/][\w.@-]+){2,}(?=[\\/])/g, "$1…");
 
 /** Classification for a provider failure, used by the job state machine. */
 export const classifyProviderFailure = (error: unknown): "UNKNOWN_PAYMENT" | "UNAUTHORIZED" | "RATE_LIMITED" | "TRANSIENT" | "FATAL" => {

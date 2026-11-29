@@ -1,3 +1,5 @@
+import { readdirSync, readFileSync } from "node:fs";
+import { join, relative } from "node:path";
 import { canonicalJson } from "./manifest.ts";
 import { sha256 } from "./db.ts";
 
@@ -14,7 +16,35 @@ import { sha256 } from "./db.ts";
 export const ADAPTER_VERSION = "nightcut.adapter.v1";
 export const REMOTION_VERSION = "4.0.547";
 
+const digests = new Map<string, string>();
+
+/**
+ * Digest of the reviewed renderer sources and bundled media. The manifest hash
+ * alone cannot see a composition or asset edit, which would otherwise let a new
+ * renderer reuse frames drawn by the old one. Computed once per process.
+ */
+export const rendererDigest = (rendererDir: string): string => {
+  const cached = digests.get(rendererDir);
+  if (cached !== undefined) return cached;
+  const files: string[] = [];
+  const walk = (directory: string) => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) walk(path);
+      else files.push(path);
+    }
+  };
+  for (const part of ["src", "scripts", "public"]) walk(join(rendererDir, part));
+  const lines = files
+    .map((path) => `${relative(rendererDir, path).replace(/\\/g, "/")}:${sha256(readFileSync(path))}`)
+    .sort();
+  const digest = sha256(lines.join("\n"));
+  digests.set(rendererDir, digest);
+  return digest;
+};
+
 export type ChunkKeyInput = {
+  rendererDigest: string;
   sourceDigest: string;
   compositionId: string;
   startFrame: number;
@@ -33,6 +63,7 @@ export const chunkCacheKey = (input: ChunkKeyInput): string =>
       adapter: ADAPTER_VERSION,
       remotion: REMOTION_VERSION,
       node: process.version,
+      renderer: input.rendererDigest,
       source: input.sourceDigest,
       composition: input.compositionId,
       frames: [input.startFrame, input.endFrame],

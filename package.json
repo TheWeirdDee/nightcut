@@ -4,10 +4,16 @@
   "version": "0.1.0",
   "description": "Personal video production agent: renders, repairs and verifies Remotion productions on a Fly.io Sprite.",
   "license": "MIT",
+  "workspaces": [
+    "renderer"
+  ],
+  "engines": {
+    "node": ">=24"
+  },
   "scripts": {
     "server": "node apps/server/src/server.ts",
     "worker": "node apps/server/src/worker.ts",
-    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p renderer/tsconfig.json",
     "manifest": "node scripts/build-sample-manifest.mjs",
     "check": "node packages/gateway/scripts/check-connectors.mjs",
     "test": "node --test apps/server/test/*.test.ts"

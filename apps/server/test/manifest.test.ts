@@ -64,6 +64,7 @@ test("canonical JSON is stable and key-ordered", () => {
 
 test("chunk keys change with the active take and stay stable otherwise", () => {
   const base = {
+    rendererDigest: "r".repeat(64),
     sourceDigest: "a".repeat(64),
     compositionId: "Nightcut",
     startFrame: 150,

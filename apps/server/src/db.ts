@@ -20,10 +20,12 @@ export const sha256 = (value: string | Uint8Array): string =>
   createHash("sha256").update(value).digest("hex");
 
 const SCHEMA = `
+-- busy_timeout comes first: the web and worker processes can open the database
+-- at the same moment, and switching to WAL needs a lock.
+PRAGMA busy_timeout = 5000;
 PRAGMA journal_mode = WAL;
 PRAGMA synchronous = FULL;
 PRAGMA foreign_keys = ON;
-PRAGMA busy_timeout = 5000;
 
 CREATE TABLE IF NOT EXISTS schema_migrations (
   version INTEGER PRIMARY KEY,
@@ -439,13 +441,6 @@ export const appendEvent = (db: Db, event: EventInput): number => {
       nowIso(),
     );
   return Number(result.lastInsertRowid);
-};
-
-export const rowVersionBump = (db: Db, jobId: string): void => {
-  db.prepare("UPDATE jobs SET row_version = row_version + 1, updated_at = ? WHERE id = ?").run(
-    nowIso(),
-    jobId,
-  );
 };
 
 export const newId = (prefix: string): string =>

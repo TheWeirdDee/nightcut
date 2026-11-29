@@ -215,12 +215,17 @@ export function createAssemblyAiClient(config: AssemblyAiClientConfig) {
       try {
         transcript = await getTranscript(id);
       } catch (error) {
-        // Rate limited polling: wait the advertised time, which is >= interval.
-        if (error instanceof GatewayError && error.status === 429 && error.retryAfterSeconds !== null) {
-          await wait(error.retryAfterSeconds * 1000);
-          continue;
+        // Polling is a safe GET: rate limits, 5xx and dropped connections are
+        // retried until the deadline, honouring any advertised wait.
+        if (
+          !(error instanceof GatewayError) ||
+          !(error.status === null || error.status === 429 || error.status >= 500) ||
+          Date.now() + intervalMs >= deadline
+        ) {
+          throw error;
         }
-        throw error;
+        await wait(Math.max(intervalMs, (error.retryAfterSeconds ?? 0) * 1000));
+        continue;
       }
 
       if (transcript.status === "completed") return transcript;

@@ -10,7 +10,19 @@ import type { HeardWord } from "./align.ts";
 export type Cue = { startMs: number; endMs: number; text: string };
 
 const MAX_CUE_MS = 6_000;
-const MAX_CUE_CHARS = 84;
+const MAX_LINE_CHARS = 42;
+const MAX_CUE_LINES = 2;
+
+/** Greedy line wrap. A single word longer than a line keeps a line to itself. */
+export const wrapCue = (text: string): string[] => {
+  const lines: string[] = [];
+  for (const word of text.split(" ")) {
+    const last = lines[lines.length - 1];
+    if (last !== undefined && last.length + 1 + word.length <= MAX_LINE_CHARS) lines[lines.length - 1] = `${last} ${word}`;
+    else lines.push(word);
+  }
+  return lines;
+};
 
 export const buildCues = (words: HeardWord[]): Cue[] => {
   const cues: Cue[] = [];
@@ -30,8 +42,8 @@ export const buildCues = (words: HeardWord[]): Cue[] => {
       continue;
     }
     const start = current[0]!.start;
-    const chars = current.reduce((sum, entry) => sum + entry.text.length + 1, 0);
-    if (word.end - start > MAX_CUE_MS || chars + word.text.length > MAX_CUE_CHARS) flush();
+    const candidate = [...current, word].map((entry) => entry.text).join(" ");
+    if (word.end - start > MAX_CUE_MS || wrapCue(candidate).length > MAX_CUE_LINES) flush();
     current.push(word);
   }
   flush();
@@ -51,17 +63,17 @@ const stampVtt = (ms: number): string => stampSrt(ms).replace(",", ".");
 
 export const buildSrt = (words: HeardWord[]): string =>
   buildCues(words)
-    .map((cue, index) => `${index + 1}\n${stampSrt(cue.startMs)} --> ${stampSrt(cue.endMs)}\n${cue.text}\n`)
+    .map((cue, index) => `${index + 1}\n${stampSrt(cue.startMs)} --> ${stampSrt(cue.endMs)}\n${wrapCue(cue.text).join("\n")}\n`)
     .join("\n");
 
-export const buildVtt = (words: HeardWord[]): string =>
-  `WEBVTT\n\n${buildCues(words)
-    .map((cue) => `${stampVtt(cue.startMs)} --> ${stampVtt(cue.endMs)}\n${cue.text}\n`)
+export const buildVtt = (words: HeardWord[], note?: string): string =>
+  `WEBVTT\n\n${note ? `NOTE\n${note}\n\n` : ""}${buildCues(words)
+    .map((cue) => `${stampVtt(cue.startMs)} --> ${stampVtt(cue.endMs)}\n${wrapCue(cue.text).join("\n")}\n`)
     .join("\n")}`;
 
 export type ReportCheck = {
   type: string;
-  status: "PASS" | "WARN" | "FAIL" | "UNCERTAIN";
+  status: "PASS" | "WARN" | "FAIL" | "UNCERTAIN" | "HUMAN_CONFIRMED" | "SIMULATED";
   scope: string;
   detail: string;
   observed: unknown;
@@ -77,12 +89,14 @@ export type ReportScene = {
   expectedText: string | null;
   heardText: string | null;
   wer: number | null;
-  status: "PASS" | "WARN" | "FAIL" | "UNCERTAIN" | "PENDING";
+  status: "PASS" | "WARN" | "FAIL" | "UNCERTAIN" | "HUMAN_CONFIRMED" | "SIMULATED" | "NOT_APPLICABLE";
   diff: string | null;
 };
 
 export type VerificationReport = {
   schemaVersion: 1;
+  /** `simulated` means no provider ran. Absent on reports made before the field existed. */
+  providerMode?: "live" | "simulated";
   jobId: string;
   projectName: string;
   sourceHash: string;
@@ -151,14 +165,16 @@ th,td{text-align:left;padding:9px 12px;border-bottom:1px solid #242833;font-size
 th{color:#A7ADBC;font-weight:500;background:#14161d}
 code{font-family:ui-monospace,monospace;font-size:12px;color:#A7ADBC}
 .status{font-size:11px;letter-spacing:.06em;padding:2px 7px;border-radius:999px;border:1px solid currentColor}
-.pass{color:#67D6A2}.warn,.uncertain{color:#F1B66A}.fail{color:#FF8989}.pending{color:#A7ADBC}
+.pass{color:#67D6A2}.warn,.uncertain,.human_confirmed,.simulated{color:#F1B66A}.fail{color:#FF8989}.not_applicable{color:#A7ADBC}
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:10px;margin-top:10px}
 .card{background:#171922;border:1px solid #242833;border-radius:10px;padding:14px}
 .card b{display:block;font-size:12px;color:#A7ADBC;font-weight:500;margin-bottom:6px}
 .note{color:#A7ADBC;font-size:13px;margin-top:10px}
+.banner{border:2px solid #F1B66A;color:#F1B66A;border-radius:10px;padding:12px 14px;margin:16px 0;font-weight:600}
 </style></head><body>
 <h1>Verification report</h1>
 <p class="meta">${escapeHtml(report.projectName)} · job ${escapeHtml(report.jobId)} · generation ${report.generation} · generated ${escapeHtml(report.generatedAt)}</p>
+${report.providerMode === "simulated" ? `<p class="banner">${escapeHtml(report.limitations[0] ?? "Simulated provider run.")}</p>` : ""}
 <p class="meta">Delivered: <b>${report.delivered ? "yes" : "no"}</b> · manifest ${escapeHtml(report.manifestHash.slice(0, 16))}… · source ${escapeHtml(report.sourceHash.slice(0, 16))}…</p>
 <h2>Output</h2>
 <div class="grid">

@@ -67,6 +67,10 @@ const NUMBER_WORDS: Record<string, string> = {
   thousand: "1000",
 };
 
+/** Own entries only: a spoken "constructor" is a word, not an object member. */
+const lookup = (table: Record<string, string>, key: string): string | undefined =>
+  Object.hasOwn(table, key) ? table[key] : undefined;
+
 /**
  * NFKC + casefold + punctuation removal, then number-word expansion so "two"
  * and "2" compare equal. Negations and names are never removed.
@@ -80,14 +84,26 @@ export const normalizeForComparison = (text: string, aliases: Record<string, str
     .replace(/\s+/g, " ")
     .trim();
   if (folded === "") return [];
-  return folded
-    .split(" ")
-    .map((token) => NUMBER_WORDS[token] ?? token)
-    .map((token) => aliases[token] ?? token)
-    .filter((token) => token !== "");
+  // A hyphenated number ("twenty-one") is split so it composes like two words.
+  const words = folded.split(" ").flatMap((word) => {
+    const parts = word.split("-");
+    return parts.length === 2 && isTens(lookup(NUMBER_WORDS, parts[0]!)) && isUnit(lookup(NUMBER_WORDS, parts[1]!)) ? parts : [word];
+  });
+  const tokens: string[] = [];
+  for (let index = 0; index < words.length; index += 1) {
+    const value = lookup(NUMBER_WORDS, words[index]!);
+    const next = lookup(NUMBER_WORDS, words[index + 1] ?? "");
+    // Only number words join: the digits "20 1" stay two tokens.
+    if (isTens(value) && isUnit(next)) {
+      tokens.push(String(Number(value) + Number(next)));
+      index += 1;
+    } else tokens.push(value ?? words[index]!);
+  }
+  return tokens.map((token) => lookup(aliases, token) ?? token).filter((token) => token !== "");
 };
 
-const cost = (op: AlignOp): number => (op.op === "equal" ? 0 : 1);
+const isTens = (token: string | undefined): boolean => token !== undefined && /^[2-9]0$/.test(token);
+const isUnit = (token: string | undefined): boolean => token !== undefined && /^[1-9]$/.test(token);
 
 /** Token-level Levenshtein alignment with backtrace (unit costs). */
 export const alignTokens = (expected: string[], heard: HeardWord[]): AlignOp[] => {
@@ -177,7 +193,11 @@ export const mergeCompoundWords = (expectedTokens: string[], heard: HeardWord[])
     for (let span = 3; span >= 2; span -= 1) {
       if (index + span > heard.length) continue;
       const slice = heard.slice(index, index + span);
-      const joined = slice.map((word) => word.text).join("");
+      let joined = slice.map((word) => word.text).join("");
+      // "twenty" + "one", heard as two words, is the expected number 21.
+      if (span === 2 && isTens(slice[0]!.text) && isUnit(slice[1]!.text)) {
+        joined = String(Number(slice[0]!.text) + Number(slice[1]!.text));
+      }
       if (expectedSet.has(joined) && !expectedSet.has(current.text)) {
         const confidences = slice.map((word) => word.confidence ?? 1);
         merged.push({
@@ -199,10 +219,12 @@ export const mergeCompoundWords = (expectedTokens: string[], heard: HeardWord[])
 export type CompareOptions = {
   /** Tokens that must be heard exactly (names, product terms, numbers). */
   criticalTerms?: string[];
-  /** Weighted word-error threshold above which the take is wrong. */
+  /** Word-error rate above which the take is wrong however unsure the provider is. */
   maxWer?: number;
-  /** Below this mean confidence the result is uncertain rather than failed. */
+  /** Below this mean confidence even an exact match is only uncertain. */
   minMeanConfidence?: number;
+  /** A differing word heard at or above this confidence is a mismatch. */
+  confidentWord?: number;
   aliases?: Record<string, string>;
 };
 
@@ -215,12 +237,11 @@ export const compareNarration = (
   const expectedTokens = normalizeForComparison(expectedText, aliases);
   // Align on the same normalised tokens used for the expected side, otherwise
   // spelling, case and punctuation differences count as word errors.
+  // One provider word can normalise to several tokens ("1,000" or "e.g."), so
+  // each token becomes its own entry; punctuation-only words disappear.
   const normalizedHeard: HeardWord[] = mergeCompoundWords(
     expectedTokens,
-    heard.map((word) => ({
-      ...word,
-      text: normalizeForComparison(word.text, aliases).join(" ") || word.text.toLowerCase(),
-    })),
+    heard.flatMap((word) => normalizeForComparison(word.text, aliases).map((text) => ({ ...word, text }))),
   );
   const heardTokens = normalizeForComparison(normalizedHeard.map((word) => word.text).join(" "), aliases);
   const ops = alignTokens(expectedTokens, normalizedHeard);
@@ -242,6 +263,11 @@ export const compareNarration = (
 
   const maxWer = options.maxWer ?? 0.34;
   const minMeanConfidence = options.minMeanConfidence ?? 0.5;
+  const confidentWord = options.confidentWord ?? 0.75;
+  // Only a disagreement the provider itself doubts can be called uncertain. An
+  // omitted word has no confidence, so an omission is always a mismatch.
+  const disagreements = ops.filter((op) => op.op !== "equal");
+  const doubtful = disagreements.every((op) => op.heard !== null && op.confidence !== null && op.confidence < confidentWord);
 
   let status: NarrationComparison["status"] = "PASS";
   let reason: string | null = null;
@@ -257,7 +283,11 @@ export const compareNarration = (
   } else if (equal === 0 && expectedTokens.length > 0) {
     status = "FAIL";
     reason = "SCRIPT_MISMATCH";
-  } else if ((meanConfidence !== null && meanConfidence < minMeanConfidence) || wer > maxWer / 2) {
+  } else if (disagreements.length > 0 && !doubtful) {
+    // One confident wrong word, such as an added "not", changes the line.
+    status = "FAIL";
+    reason = "SCRIPT_MISMATCH";
+  } else if (disagreements.length > 0 || (meanConfidence !== null && meanConfidence < minMeanConfidence)) {
     status = "UNCERTAIN";
     reason = "LOW_CONFIDENCE";
   }
@@ -288,5 +318,3 @@ export const diffForDisplay = (comparison: NarrationComparison): string =>
       return `[+${op.heard}]`;
     })
     .join(" ");
-
-export { cost };

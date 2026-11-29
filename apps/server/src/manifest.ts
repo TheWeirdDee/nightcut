@@ -72,6 +72,9 @@ const isInt = (value: unknown, min = 0): value is number =>
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
+const isFrameRange = (value: unknown): boolean =>
+  Array.isArray(value) && value.length === 2 && isInt(value[0]) && isInt(value[1]) && value[1] > value[0];
+
 const unknownKeys = (value: Record<string, unknown>, allowed: string[]): string[] =>
   Object.keys(value).filter((key) => !allowed.includes(key));
 
@@ -116,6 +119,12 @@ export const validateManifest = (input: unknown): { issues: ManifestIssue[]; man
   }
   if (!isInt(input.durationFrames, 1)) fail("durationFrames", "durationFrames must be a positive integer.");
   if (input.language !== "en") fail("language", "The supported locale is \"en\".");
+  if (
+    input.baseProps !== undefined &&
+    (!isRecord(input.baseProps) || (input.baseProps.title !== undefined && typeof input.baseProps.title !== "string"))
+  ) {
+    fail("baseProps", "baseProps must be an object whose title, when present, is text.");
+  }
 
   const assets = Array.isArray(input.assets) ? input.assets : null;
   if (!assets) fail("assets", "assets must be an array.");
@@ -148,6 +157,7 @@ export const validateManifest = (input: unknown): { issues: ManifestIssue[]; man
   if (!scenes) fail("scenes", "scenes must be an array.");
   const sceneIds = new Set<string>();
   const sceneList: ManifestScene[] = [];
+  const bindingKeys = new Set<string>();
   if (scenes) {
     if (scenes.length === 0 || scenes.length > 100) fail("scenes", "1-100 scenes are supported.");
     scenes.forEach((scene, index) => {
@@ -205,7 +215,10 @@ export const validateManifest = (input: unknown): { issues: ManifestIssue[]; man
           }
           if (typeof narration.bindingKey !== "string" || !ID.test(narration.bindingKey)) {
             fail(`${nPath}.bindingKey`, "bindingKey must match [a-zA-Z0-9_-]{1,64}.");
-          }
+          } else if (bindingKeys.has(narration.bindingKey)) {
+            // One binding selects one take, so two scenes cannot share a key.
+            fail(`${nPath}.bindingKey`, `Duplicate bindingKey "${narration.bindingKey}".`);
+          } else bindingKeys.add(narration.bindingKey);
           const approved = Array.isArray(narration.approvedAssetIds) ? narration.approvedAssetIds : null;
           if (!approved || approved.length === 0 || approved.length > 3) {
             fail(`${nPath}.approvedAssetIds`, "1-3 approved takes are supported.");
@@ -221,10 +234,30 @@ export const validateManifest = (input: unknown): { issues: ManifestIssue[]; man
           }
           if (!Array.isArray(narration.expectedSpeechRanges) || narration.expectedSpeechRanges.length === 0) {
             fail(`${nPath}.expectedSpeechRanges`, "At least one expected speech range is required.");
+          } else if (!narration.expectedSpeechRanges.every(isFrameRange)) {
+            fail(`${nPath}.expectedSpeechRanges`, "Each range must be [startFrame, endFrame] with end after start.");
           }
         }
       }
+      for (const field of ["intentionalBlackRanges", "intentionalSilenceRanges"] as const) {
+        const ranges = scene[field];
+        if (ranges !== undefined && (!Array.isArray(ranges) || !ranges.every(isFrameRange))) {
+          fail(`${path}.${field}`, "Each range must be [startFrame, endFrame] with end after start.");
+        }
+      }
+      if (scene.dependsOnSceneIds !== undefined && !Array.isArray(scene.dependsOnSceneIds)) {
+        fail(`${path}.dependsOnSceneIds`, "dependsOnSceneIds must be an array.");
+      }
       sceneList.push(scene as unknown as ManifestScene);
+    });
+
+    sceneList.forEach((scene, index) => {
+      if (!Array.isArray(scene.dependsOnSceneIds)) return;
+      for (const dependency of scene.dependsOnSceneIds) {
+        if (!sceneIds.has(dependency) || dependency === scene.id) {
+          fail(`scenes[${index}].dependsOnSceneIds`, `Unknown scene reference "${String(dependency)}".`);
+        }
+      }
     });
 
     const ordered = [...sceneList]

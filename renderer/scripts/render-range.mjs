@@ -28,12 +28,12 @@
  *   "concurrency": 1
  * }
  *
- * Events: validated | started | progress | completed | failed
+ * Events: validated | started | browser | bundling | progress | completed | failed
  */
-import { mkdir } from "node:fs/promises";
+import { mkdir, rm } from "node:fs/promises";
 import { dirname } from "node:path";
 import { bundle } from "@remotion/bundler";
-import { renderMedia, selectComposition } from "@remotion/renderer";
+import { ensureBrowser, renderMedia, selectComposition } from "@remotion/renderer";
 import { buildProps, PropsRejectedError } from "../src/adapter.ts";
 
 const emit = (event, payload = {}) => {
@@ -105,12 +105,28 @@ const main = async () => {
   const startedAt = Date.now();
   emit("started", { startFrame, endFrame, totalFrames, compositionId, pid: process.pid });
 
+  let serveUrl = null;
+  let exitCode = 0;
   try {
     await mkdir(dirname(outputPath), { recursive: true });
 
+    // A fresh machine downloads headless Chrome first. Without these events the
+    // download looks like a stall and the watchdog kills the render.
+    await ensureBrowser({
+      onBrowserDownload: () => ({
+        version: null,
+        onProgress: ({ percent }) => emit("browser", { percent: Math.round(percent * 100) }),
+      }),
+    });
+
     // Approved takes are webpack imports, so the bundle carries exactly the
     // assets that were present at build time. No publicDir is served.
-    const serveUrl = await bundle({ entryPoint });
+    // Bundling can take minutes on a cold machine, so it reports progress to
+    // keep the worker's no-progress watchdog honest.
+    serveUrl = await bundle({
+      entryPoint,
+      onProgress: (percent) => emit("bundling", { percent }),
+    });
 
     const composition = await selectComposition({ serveUrl, id: compositionId, inputProps });
 
@@ -143,8 +159,12 @@ const main = async () => {
       classification: safeCode(error),
       details: error instanceof Error ? error.message.slice(0, 2000) : "unknown",
     });
-    process.exit(1);
+    exitCode = 1;
+  } finally {
+    // Every bundle is a fresh temporary directory; leaving them fills the disk.
+    if (serveUrl) await rm(serveUrl, { recursive: true, force: true }).catch(() => {});
   }
+  if (exitCode !== 0) process.exit(exitCode);
 };
 
 main().catch((error) => {

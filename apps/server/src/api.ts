@@ -1,8 +1,9 @@
 import { createHash, randomBytes, scryptSync, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { createReadStream, readFileSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { pipeline } from "node:stream";
 import { canonicalJson, validateManifest } from "./manifest.ts";
 import type { ProjectManifest } from "./manifest.ts";
 import { appendEvent, immediate, newId, nowIso, sha256, WORKSPACE_ID, type Db } from "./db.ts";
@@ -10,7 +11,9 @@ import { directories, type NightcutConfig } from "./config.ts";
 import { ERROR_COPY, NightcutError, describeGatewayError, type ErrorCode } from "./errors.ts";
 import type { ConnectorSet } from "./connectors.ts";
 import type { BlobStore } from "./media.ts";
-import { ownerApproveTake } from "./pipeline.ts";
+import { ownerApproveTake, ownerConfirmTranscript } from "./pipeline.ts";
+import { deleteProduction } from "./retention.ts";
+import { SIMULATED_MODEL } from "./simulated.ts";
 
 /**
  * HTTP API v1 (PRD 12).
@@ -45,6 +48,11 @@ const json = (res: ServerResponse, status: number, data: unknown, meta: Record<s
 };
 
 const errorJson = (res: ServerResponse, error: unknown): void => {
+  const requestId = randomBytes(6).toString("hex");
+  // The browser gets a safe sentence and a reference; the cause stays in the log.
+  if (!(error instanceof NightcutError)) {
+    process.stderr.write(`${JSON.stringify({ ts: nowIso(), level: "error", component: "api", requestId, detail: error instanceof Error ? error.stack : String(error) })}\n`);
+  }
   const code: ErrorCode = error instanceof NightcutError ? error.code : "INTERNAL";
   const status = error instanceof NightcutError ? error.status : 500;
   const details =
@@ -57,8 +65,8 @@ const errorJson = (res: ServerResponse, error: unknown): void => {
   });
   res.end(
     JSON.stringify({
-      error: { code, ...details, action: ERROR_COPY[code].action, detail: code === "INTERNAL" ? describeGatewayError(error) : undefined },
-      meta: { requestId: randomBytes(6).toString("hex"), at: nowIso() },
+      error: { code, ...details, action: ERROR_COPY[code].action },
+      meta: { requestId, at: nowIso() },
     }),
   );
 };
@@ -74,11 +82,16 @@ const readBody = async (req: IncomingMessage): Promise<unknown> => {
   }
   const text = Buffer.concat(chunks).toString("utf8");
   if (text.trim() === "") return {};
+  let parsed: unknown;
   try {
-    return JSON.parse(text);
+    parsed = JSON.parse(text);
   } catch {
     throw new NightcutError("VALIDATION", { status: 400, message: "Request body is not valid JSON." });
   }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+    throw new NightcutError("VALIDATION", { status: 400, message: "Request body must be a JSON object." });
+  }
+  return parsed;
 };
 
 const parseCookies = (req: IncomingMessage): Record<string, string> => {
@@ -87,7 +100,12 @@ const parseCookies = (req: IncomingMessage): Record<string, string> => {
   for (const part of header.split(";")) {
     const index = part.indexOf("=");
     if (index === -1) continue;
-    result[part.slice(0, index).trim()] = decodeURIComponent(part.slice(index + 1).trim());
+    const value = part.slice(index + 1).trim();
+    try {
+      result[part.slice(0, index).trim()] = decodeURIComponent(value);
+    } catch {
+      /* a malformed cookie from another application is ignored */
+    }
   }
   return result;
 };
@@ -173,6 +191,91 @@ const sessionDto = (db: Db) => {
   return { ownerConfigured: owner !== undefined, login: owner?.login ?? null };
 };
 
+const PAUSABLE_STATES = ["QUEUED", "PREPARING", "RENDERING", "VERIFYING", "REPAIRING", "ASSEMBLING", "FINAL_VERIFYING"];
+
+/** The one reviewed source this build can render, with the profile it fixes. */
+const assertReviewedSource = async (config: NightcutConfig, manifest: ProjectManifest): Promise<void> => {
+  const reviewed = JSON.parse(await readFile(join(config.sampleProjectDir, "manifest.json"), "utf8")) as ProjectManifest;
+  const problems: { path: string; message: string }[] = [];
+  for (const field of ["registeredSourceId", "compositionId", "fps", "width", "height"] as const) {
+    if (manifest[field] !== reviewed[field]) {
+      problems.push({ path: field, message: `The reviewed source requires ${field} = ${String(reviewed[field])}.` });
+    }
+  }
+  if (manifest.durationFrames > reviewed.durationFrames) {
+    problems.push({ path: "durationFrames", message: `The reviewed composition is ${reviewed.durationFrames} frames long.` });
+  }
+  // The renderer plays the take bundled under an ID, whatever a manifest says, so
+  // each declared asset must be exactly that bundled file.
+  for (const asset of manifest.assets) {
+    const bundled = reviewed.assets.find((entry) => entry.id === asset.id);
+    if (!bundled || bundled.sha256 !== asset.sha256) {
+      problems.push({ path: `assets.${asset.id}`, message: "This asset is not part of the reviewed renderer build." });
+    }
+  }
+  if (problems.length > 0) {
+    throw new NightcutError("UNSUPPORTED_PROJECT", {
+      fieldErrors: problems.slice(0, 20),
+      message: "This manifest does not match the reviewed renderer source.",
+    });
+  }
+};
+
+type ConnectorState = "VERIFIED" | "UNAVAILABLE" | "NOT TESTED";
+
+/**
+ * What has actually been observed about each Sprites connector. "Configured" is
+ * never reported as working, and a direct owner key says nothing about a
+ * connector.
+ */
+const connectorSummary = (db: Db, connectors: ConnectorSet) =>
+  (["ollama", "assemblyai"] as const).map((provider) => {
+    const { client, status } = connectors[provider];
+    const check = db
+      .prepare("SELECT status, checked_at, detail_json FROM connection_checks WHERE provider = ? ORDER BY checked_at DESC LIMIT 1")
+      .get(provider) as { status: string; checked_at: string; detail_json: string | null } | undefined;
+    let state: ConnectorState = "NOT TESTED";
+    let evidence = "No connection test has run.";
+    if (status.transport !== "gateway") {
+      state = "UNAVAILABLE";
+      evidence =
+        status.transport === "direct"
+          ? "No connector is authorized. A direct owner key is configured; it is not a Sprites connector."
+          : "No connector is authorized for this Sprite.";
+    } else if (check) {
+      state = check.status === "VERIFIED" ? "VERIFIED" : "UNAVAILABLE";
+      const detail = JSON.parse(check.detail_json ?? "null") as { scope?: string; detail?: string } | null;
+      evidence = detail?.scope ?? detail?.detail ?? check.status;
+    }
+    let inference: { state: ConnectorState; evidence: string; at: string | null } | null = null;
+    if (provider === "ollama") {
+      const last = db
+        .prepare(
+          `SELECT validation_status, created_at, json_extract(evidence_json, '$.status') AS http
+           FROM decisions WHERE actor = 'MODEL' ORDER BY created_at DESC LIMIT 1`,
+        )
+        .get() as { validation_status: string; created_at: string; http: number | null } | undefined;
+      inference = !last
+        ? { state: "NOT TESTED", evidence: "No model call has been recorded.", at: null }
+        : last.validation_status === "VALID"
+          ? { state: "VERIFIED", evidence: "A model reply passed validation.", at: last.created_at }
+          : {
+              state: "UNAVAILABLE",
+              evidence: last.http === 402 ? "HTTP 402: the account has no usage credits." : `The last model call failed${last.http ? ` (HTTP ${last.http})` : ""}.`,
+              at: last.created_at,
+            };
+    }
+    return {
+      provider,
+      transport: status.transport,
+      configured: client !== null,
+      state,
+      evidence,
+      checkedAt: status.transport === "gateway" ? (check?.checked_at ?? null) : null,
+      inference,
+    };
+  });
+
 const jobDto = (db: Db, jobId: string) => {
   const row = db.prepare("SELECT * FROM jobs WHERE id = ?").get(jobId) as Record<string, unknown> | undefined;
   if (!row) throw new NightcutError("NOT_FOUND");
@@ -189,6 +292,9 @@ const jobDto = (db: Db, jobId: string) => {
     .get(jobId) as
     | { chunk_id: string; attempt_number: number; progress_json: string | null; scene_id: string; start_frame: number; end_frame: number }
     | undefined;
+  const brief = db.prepare("SELECT json_extract(json, '$.providerMode') AS mode FROM briefs WHERE id = ?").get(row.brief_id as string) as
+    | { mode: string | null }
+    | undefined;
   const countsRow = row.counts_json ? (JSON.parse(row.counts_json as string) as unknown) : null;
   const usage = db
     .prepare("SELECT metric, SUM(quantity_int) AS total FROM usage_ledger WHERE job_id = ? GROUP BY metric")
@@ -196,11 +302,10 @@ const jobDto = (db: Db, jobId: string) => {
 
   const state = String(row.state);
   const allowedActions: string[] = [];
-  if (["QUEUED", "PREPARING", "RENDERING", "VERIFYING", "REPAIRING", "ASSEMBLING", "FINAL_VERIFYING"].includes(state)) {
-    allowedActions.push("pause", "cancel");
-  }
+  if (PAUSABLE_STATES.includes(state)) allowedActions.push("pause", "cancel");
+  if (state === "BACKING_UP") allowedActions.push("cancel");
   if (state === "PAUSED") allowedActions.push("resume", "cancel");
-  if (state === "NEEDS_INPUT") allowedActions.push("review", "cancel");
+  if (state === "NEEDS_INPUT") allowedActions.push("review", "resume", "cancel");
   if (state === "FAILED" || state === "CANCELLED") allowedActions.push("retry", "delete");
   if (state === "DELIVERED") allowedActions.push("download", "delete");
 
@@ -208,6 +313,7 @@ const jobDto = (db: Db, jobId: string) => {
     id: row.id,
     projectId: row.project_id,
     projectName: project?.name ?? "Unknown project",
+    providerMode: brief?.mode === "simulated" ? "simulated" : "live",
     state,
     phase: row.phase,
     generation: row.generation,
@@ -279,6 +385,7 @@ const registerProject = async (
       message: `The manifest has ${issues.length} problem(s).`,
     });
   }
+  await assertReviewedSource(config, manifest);
   const sourceDir = input.sourceDir ?? config.sampleProjectDir;
   const assetProblems: { path: string; message: string }[] = [];
   for (const asset of manifest.assets) {
@@ -335,15 +442,88 @@ const registerProject = async (
   return { projectId, versionId, manifestHash };
 };
 
-const buildBrief = (deps: ApiDeps, projectVersionId: string, options: { allowApprovedTakeSwap: boolean }) => {
+type CreatorProfile = {
+  resolution: string;
+  fps: number;
+  language: string;
+  captions: string[];
+  glossary: string[];
+  loudnessTargetLufs: number;
+  retentionDays: number;
+};
+
+const DEFAULT_CREATOR_PROFILE: CreatorProfile = {
+  resolution: "1280x720",
+  fps: 30,
+  language: "en",
+  captions: ["srt", "vtt"],
+  glossary: [],
+  loudnessTargetLufs: -16,
+  retentionDays: 30,
+};
+
+const parseProfile = (input: Record<string, unknown>): Partial<CreatorProfile> => {
+  const isInt = (value: unknown, min: number, max: number) =>
+    typeof value === "number" && Number.isInteger(value) && value >= min && value <= max;
+  const isStrings = (value: unknown, max: number) =>
+    Array.isArray(value) && value.length <= max && value.every((entry) => typeof entry === "string" && entry.length <= 120);
+  const rules: Record<keyof CreatorProfile, (value: unknown) => boolean> = {
+    resolution: (value) => ["1280x720", "1920x1080", "720x1280", "1080x1920"].includes(value as string),
+    fps: (value) => [24, 25, 30, 60].includes(value as number),
+    language: (value) => value === "en",
+    captions: (value) => isStrings(value, 2) && (value as string[]).every((entry) => entry === "srt" || entry === "vtt"),
+    glossary: (value) => isStrings(value, 100),
+    loudnessTargetLufs: (value) => typeof value === "number" && value >= -40 && value <= -5,
+    retentionDays: (value) => isInt(value, 1, 365),
+  };
+  const fieldErrors: { path: string; message: string }[] = [];
+  for (const [key, value] of Object.entries(input)) {
+    const rule = Object.hasOwn(rules, key) ? rules[key as keyof CreatorProfile] : undefined;
+    if (!rule) fieldErrors.push({ path: key, message: `Unknown profile field ${key}.` });
+    else if (!rule(value)) fieldErrors.push({ path: key, message: "That value is not supported." });
+  }
+  if (fieldErrors.length > 0) {
+    throw new NightcutError("VALIDATION", {
+      status: 422,
+      fieldErrors,
+      message: `Rejected profile field(s): ${fieldErrors.map((issue) => issue.path).join(", ")}.`,
+    });
+  }
+  return input as Partial<CreatorProfile>;
+};
+
+/** The owner's saved preferences, or the documented defaults when nothing is saved. */
+const readCreatorProfile = (db: Db): CreatorProfile => {
+  const row = db.prepare("SELECT json FROM profile LIMIT 1").get() as { json: string } | undefined;
+  const stored = row ? (JSON.parse(row.json) as Partial<CreatorProfile>) : {};
+  return { ...DEFAULT_CREATOR_PROFILE, ...stored, glossary: stored.glossary ?? [] };
+};
+
+const buildBrief = (
+  deps: ApiDeps,
+  projectId: string,
+  projectVersionId: string,
+  options: { allowApprovedTakeSwap: boolean; maxRenderMinutes?: number },
+) => {
   const { db, config } = deps;
   const version = db
-    .prepare("SELECT manifest_json, manifest_hash FROM project_versions WHERE id = ?")
-    .get(projectVersionId) as { manifest_json: string; manifest_hash: string } | undefined;
+    .prepare("SELECT manifest_json, manifest_hash FROM project_versions WHERE id = ? AND project_id = ?")
+    .get(projectVersionId, projectId) as { manifest_json: string; manifest_hash: string } | undefined;
   if (!version) throw new NightcutError("NOT_FOUND", { message: "That project version does not exist." });
   const manifest = JSON.parse(version.manifest_json) as ProjectManifest;
+  const creatorProfile = readCreatorProfile(db);
+  // The per-production cap is frozen with the brief so a settings change later
+  // cannot silently widen or narrow work the owner already approved.
+  const requestedBudget = Number(options.maxRenderMinutes ?? config.limits.maxJobMinutes);
+  // A quarter minute is the smallest useful cap; the upper bound is the global
+  // job limit. Fractions let an owner verify the guard without wasting a render.
+  const maxRenderMinutes = Math.max(
+    0.25,
+    Math.min(config.limits.maxJobMinutes, Number.isFinite(requestedBudget) ? requestedBudget : config.limits.maxJobMinutes),
+  );
 
   const snapshot = {
+    creatorProfile,
     projectVersionId,
     manifestHash: version.manifest_hash,
     sourceHash: version.manifest_hash,
@@ -368,8 +548,9 @@ const buildBrief = (deps: ApiDeps, projectVersionId: string, options: { allowApp
       audioSampleRate: 48000,
       captions: ["srt", "vtt"],
     },
-    model: config.model,
-    sttModels: config.sttModels,
+    providerMode: config.providerMode,
+    model: config.providerMode === "simulated" ? "not called" : config.model,
+    sttModels: config.providerMode === "simulated" ? [SIMULATED_MODEL] : config.sttModels,
     policy: {
       allowTransientRetry: true,
       allowLowerConcurrency: true,
@@ -379,8 +560,16 @@ const buildBrief = (deps: ApiDeps, projectVersionId: string, options: { allowApp
       maxAttemptsPerChunk: config.limits.maxAttemptsPerChunk,
       maxRepairCycles: config.limits.maxRepairCycles,
       maxJobMinutes: config.limits.maxJobMinutes,
+      maxRenderMinutes,
     },
-    consent: { providerSharing: true, confirmedAt: nowIso(), statement: "Rendered audio is sent to AssemblyAI and bounded redacted diagnostics to Ollama through the configured transport." },
+    consent: {
+      providerSharing: config.providerMode === "live",
+      confirmedAt: nowIso(),
+      statement:
+        config.providerMode === "simulated"
+          ? "Simulated provider mode: no audio or diagnostics are sent to any provider, and narration is not verified."
+          : "Rendered audio is sent to AssemblyAI and bounded redacted diagnostics to Ollama through the configured transport.",
+    },
   };
   const hash = sha256(canonicalJson(snapshot));
   const existing = db.prepare("SELECT id FROM briefs WHERE project_version_id = ? AND hash = ?").get(projectVersionId, hash) as
@@ -430,8 +619,15 @@ const serveFile = async (
   request: IncomingMessage,
   contentType: string,
   etag: string,
+  filename: string,
 ): Promise<void> => {
-  const info = await stat(filePath);
+  let info;
+  try {
+    info = await stat(filePath);
+  } catch {
+    throw new NightcutError("NOT_FOUND", { message: "This file is no longer available." });
+  }
+  const download = contentType === "video/mp4" && !request.url?.includes("download=1") ? "inline" : "attachment";
   const range = request.headers.range;
   const commonHeaders = {
     "content-type": contentType,
@@ -439,18 +635,20 @@ const serveFile = async (
     etag: `"${etag}"`,
     "cache-control": "private, max-age=0, must-revalidate",
     "x-content-type-options": "nosniff",
-    "content-disposition": `inline; filename="${filePath.split(/[\\/]/).pop() ?? "artifact"}"`,
+    "content-disposition": `${download}; filename="${filename}"`,
   };
+  const send = (start: number, end: number) =>
+    pipeline(createReadStream(filePath, { start, end }), res, () => {
+      /* a viewer that seeks or leaves closes the stream early; nothing to do */
+    });
   if (typeof range === "string") {
     const match = /^bytes=(\d*)-(\d*)$/.exec(range.trim());
-    if (!match) {
-      res.writeHead(416, { "content-range": `bytes */${info.size}` });
-      res.end();
-      return;
-    }
-    const start = match[1] === "" ? 0 : Number(match[1]);
-    const end = match[2] === "" ? info.size - 1 : Math.min(Number(match[2]), info.size - 1);
-    if (start > end || start >= info.size) {
+    // "bytes=-500" means the last 500 bytes, not the first 501.
+    const suffix = match !== null && match[1] === "" && match[2] !== "";
+    const start = !match ? -1 : suffix ? Math.max(0, info.size - Number(match[2])) : Number(match[1]);
+    const end = !match || suffix || match[2] === "" ? info.size - 1 : Math.min(Number(match[2]), info.size - 1);
+    const empty = match !== null && ((match[1] === "" && match[2] === "") || (suffix && Number(match[2]) === 0));
+    if (!match || empty || start > end || start >= info.size) {
       res.writeHead(416, { "content-range": `bytes */${info.size}` });
       res.end();
       return;
@@ -460,18 +658,47 @@ const serveFile = async (
       "content-range": `bytes ${start}-${end}/${info.size}`,
       "content-length": String(end - start + 1),
     });
-    createReadStream(filePath, { start, end }).pipe(res);
+    send(start, end);
     return;
   }
   res.writeHead(200, { ...commonHeaders, "content-length": String(info.size) });
-  createReadStream(filePath).pipe(res);
+  if (info.size === 0) {
+    res.end();
+    return;
+  }
+  send(0, info.size - 1);
+};
+
+/** What a stored hash is, so a download gets a real name and media type. */
+const describeArtifact = (db: Db, hash: string): { mediaType: string; filename: string } | null => {
+  const delivery = db
+    .prepare(
+      `SELECT id, final_blob_sha256, report_blob_sha256, srt_blob_sha256, vtt_blob_sha256, manifest_json FROM deliveries
+       WHERE ?1 IN (final_blob_sha256, report_blob_sha256, srt_blob_sha256, vtt_blob_sha256, json_extract(manifest_json, '$.checksums'))
+       ORDER BY created_at DESC LIMIT 1`,
+    )
+    .get(hash) as Record<string, string> | undefined;
+  if (delivery) {
+    const manifest = JSON.parse(delivery.manifest_json!) as { output: { name: string } };
+    if (hash === delivery.final_blob_sha256) return { mediaType: "video/mp4", filename: manifest.output.name.replace(/[^a-zA-Z0-9._-]+/g, "-") };
+    // SubRip has no comment syntax, so a simulated file says so in its name.
+    const mark = (JSON.parse(delivery.manifest_json!) as { providerMode?: string }).providerMode === "simulated" ? ".simulated" : "";
+    if (hash === delivery.srt_blob_sha256) return { mediaType: "application/x-subrip", filename: `captions${mark}.srt` };
+    if (hash === delivery.vtt_blob_sha256) return { mediaType: "text/vtt", filename: `captions${mark}.vtt` };
+    if (hash === delivery.report_blob_sha256) return { mediaType: "application/json", filename: "verification.json" };
+    return { mediaType: "text/plain; charset=utf-8", filename: "checksums.sha256" };
+  }
+  const blob = db.prepare("SELECT media_type FROM blobs WHERE sha256 = ?").get(hash) as { media_type: string } | undefined;
+  if (!blob) return null;
+  return { mediaType: blob.media_type, filename: `${hash.slice(0, 16)}${blob.media_type === "video/mp4" ? ".mp4" : ""}` };
 };
 
 const sse = (deps: ApiDeps, req: IncomingMessage, res: ServerResponse, jobId: string): void => {
   const url = new URL(req.url ?? "/", "http://localhost");
   const lastEventHeader = req.headers["last-event-id"];
+  // A reconnecting browser sends Last-Event-ID, which is newer than the query.
   let cursor = Number(
-    url.searchParams.get("after") ?? (typeof lastEventHeader === "string" ? lastEventHeader : "0"),
+    (typeof lastEventHeader === "string" ? lastEventHeader : null) ?? url.searchParams.get("after") ?? "0",
   );
   if (!Number.isFinite(cursor) || cursor < 0) cursor = 0;
 
@@ -488,6 +715,7 @@ const sse = (deps: ApiDeps, req: IncomingMessage, res: ServerResponse, jobId: st
     res.write(
       `id: ${row.sequence}\nevent: ${row.event_type}\ndata: ${JSON.stringify({
         schemaVersion: 1,
+        type: row.event_type,
         jobId,
         sequence: row.sequence,
         generation: row.generation,
@@ -499,19 +727,41 @@ const sse = (deps: ApiDeps, req: IncomingMessage, res: ServerResponse, jobId: st
   };
 
   const flush = () => {
-    const rows = deps.db
-      .prepare("SELECT sequence, event_type, payload_json, occurred_at, generation FROM events WHERE job_id = ? AND sequence > ? ORDER BY sequence LIMIT 200")
-      .all(jobId, cursor) as { sequence: number; event_type: string; payload_json: string; occurred_at: string; generation: number | null }[];
-    for (const row of rows) send(row);
+    try {
+      const rows = deps.db
+        .prepare("SELECT sequence, event_type, payload_json, occurred_at, generation FROM events WHERE job_id = ? AND sequence > ? ORDER BY sequence LIMIT 200")
+        .all(jobId, cursor) as { sequence: number; event_type: string; payload_json: string; occurred_at: string; generation: number | null }[];
+      for (const row of rows) send(row);
+    } catch {
+      /* a busy database is retried on the next tick */
+    }
   };
 
   flush();
   const poll = setInterval(flush, 700);
   const heartbeat = setInterval(() => res.write(": keep-alive\n\n"), 15_000);
-  req.on("close", () => {
+  // The response closes when the viewer leaves; the request stream does not.
+  res.on("close", () => {
     clearInterval(poll);
     clearInterval(heartbeat);
   });
+};
+
+const checksumFile = (manifestJson: string) => {
+  const sha = (JSON.parse(manifestJson) as { checksums?: string }).checksums;
+  return sha ? [{ kind: "checksums.sha256", sha256: sha, url: `/api/v1/artifacts/${sha}/content` }] : [];
+};
+
+const requeue = (db: Db, jobId: string, phase: string): void => {
+  db.prepare(
+    "UPDATE jobs SET state='QUEUED', phase=?, desired_control=NULL, failure_code=NULL, failure_message=NULL, updated_at=?, row_version=row_version+1 WHERE id=?",
+  ).run(phase, nowIso(), jobId);
+};
+
+const cancelNow = (db: Db, jobId: string): void => {
+  db.prepare(
+    "UPDATE jobs SET state='CANCELLED', phase='cancelled_by_owner', desired_control=NULL, terminal_at=?, updated_at=?, row_version=row_version+1 WHERE id=?",
+  ).run(nowIso(), nowIso(), jobId);
 };
 
 export const createApi = (deps: ApiDeps) => {
@@ -528,18 +778,26 @@ export const createApi = (deps: ApiDeps) => {
       // ---- public auth routes -------------------------------------------------
       if (path === "/api/v1/auth/session" && method === "GET") {
         const session = sessionFrom(db, req);
+        const owner = sessionDto(db);
         json(res, 200, {
           authenticated: session !== null,
           role: session?.role ?? null,
           csrfToken: session?.csrf_token ?? null,
           expiresAt: session?.expires_at ?? null,
-          ...sessionDto(db),
+          ownerConfigured: owner.ownerConfigured,
+          providerMode: config.providerMode,
+          // The login name is not disclosed to anonymous visitors.
+          login: session ? owner.login : null,
         });
         return true;
       }
 
       if (path === "/api/v1/auth/login" && method === "POST") {
-        const ip = req.socket.remoteAddress ?? "unknown";
+        const peer = req.socket.remoteAddress ?? "unknown";
+        // Behind a loopback proxy every visitor shares one peer address, so take
+        // the hop that proxy appended. A direct client cannot choose its bucket.
+        const forwarded = String(req.headers["x-forwarded-for"] ?? "").split(",").pop()?.trim();
+        const ip = /^(::1|::ffff:127\.|127\.)/.test(peer) && forwarded ? forwarded : peer;
         const now = Date.now();
         const bucket = loginAttempts.get(ip);
         if (bucket && bucket.resetAt > now && bucket.count >= 8) {
@@ -558,6 +816,7 @@ export const createApi = (deps: ApiDeps) => {
           throw new NightcutError("FORBIDDEN", { status: 401, message: "Sign-in failed. Check your credentials." });
         }
         loginAttempts.delete(ip);
+        db.prepare("DELETE FROM sessions WHERE expires_at < ?").run(nowIso());
         const token = randomBytes(TOKEN_BYTES).toString("base64url");
         const csrf = randomBytes(24).toString("base64url");
         const expiresAt = new Date(Date.now() + 12 * 3_600_000).toISOString();
@@ -580,10 +839,11 @@ export const createApi = (deps: ApiDeps) => {
       }
 
       if (path === "/api/v1/health/ready" && method === "GET") {
+        const heartbeat = workerHeartbeat(config);
         const checks = {
           database: (db.prepare("SELECT 1 AS ok").get() as { ok: number }).ok === 1,
-          rendererEntry: true,
-          worker: workerHeartbeat(config) !== null,
+          rendererEntry: existsSync(config.entryPoint),
+          worker: heartbeat !== null && !heartbeat.stale,
         };
         const ready = checks.database;
         json(res, ready ? 200 : 503, { ready, checks }, { readiness: ready ? "ready" : "not_ready" });
@@ -595,16 +855,15 @@ export const createApi = (deps: ApiDeps) => {
         const lastChecks = db
           .prepare("SELECT provider, status, checked_at, elapsed_ms FROM connection_checks ORDER BY checked_at DESC LIMIT 4")
           .all() as { provider: string; status: string; checked_at: string; elapsed_ms: number | null }[];
+        const heartbeat = workerHeartbeat(config);
         json(res, 200, {
-          service: "operational",
+          service: heartbeat && !heartbeat.stale ? "operational" : "degraded",
           checkedAt: nowIso(),
-          worker: workerHeartbeat(config),
-          connectors: [
-            // "configured" means a transport exists; it is not a reachability claim.
-            // Reachability is only reported by a recorded connection check.
-            { provider: "ollama", transport: connectors.ollama.status.transport, configured: connectors.ollama.client !== null },
-            { provider: "assemblyai", transport: connectors.assemblyai.status.transport, configured: connectors.assemblyai.client !== null },
-          ],
+          // Public route: liveness only, never which production is running.
+          worker: heartbeat ? { at: heartbeat.at, stale: heartbeat.stale } : null,
+          providerMode: config.providerMode,
+          // "configured" means a transport exists; only `state` says what was observed.
+          connectors: connectorSummary(db, connectors),
           lastChecks,
         });
         return true;
@@ -612,7 +871,7 @@ export const createApi = (deps: ApiDeps) => {
 
       // ---- authenticated routes ----------------------------------------------
       const session = requireSession(db, req);
-      if (method !== "GET" && path !== "/api/v1/auth/logout") {
+      if (method !== "GET" && method !== "HEAD") {
         requireCsrf(req, session);
         assertSameOrigin(req, config);
       }
@@ -640,7 +899,11 @@ export const createApi = (deps: ApiDeps) => {
         const usage = db
           .prepare("SELECT metric, SUM(quantity_int) AS total FROM usage_ledger GROUP BY metric")
           .all() as { metric: string; total: number }[];
+        const activeCount = db
+          .prepare("SELECT COUNT(*) AS n FROM jobs WHERE state NOT IN ('DELIVERED','CANCELLED','FAILED')")
+          .get() as { n: number };
         json(res, 200, {
+          activeCount: activeCount.n,
           activeJobs: active.map((job) => jobDto(db, job.id)),
           waitingDecisions: waiting.n,
           deliveryCount: deliveries.n,
@@ -661,33 +924,19 @@ export const createApi = (deps: ApiDeps) => {
       if (path === "/api/v1/profile") {
         if (method === "GET") {
           const row = db.prepare("SELECT json, updated_at FROM profile LIMIT 1").get() as { json: string; updated_at: string } | undefined;
-          json(res, 200, {
-            profile: row
-              ? JSON.parse(row.json)
-              : {
-                  resolution: "1280x720",
-                  fps: 30,
-                  language: "en",
-                  captions: ["srt", "vtt"],
-                  glossary: [],
-                  loudnessTargetLufs: -16,
-                  retentionDays: 30,
-                },
-            updatedAt: row?.updated_at ?? null,
-          });
+          json(res, 200, { profile: readCreatorProfile(db), updatedAt: row?.updated_at ?? null });
           return true;
         }
         if (method === "PUT") {
           const body = (await readBody(req)) as { profile?: unknown };
-          const allowed = ["resolution", "fps", "language", "captions", "glossary", "loudnessTargetLufs", "retentionDays"];
-          const profile = body.profile as Record<string, unknown> | undefined;
-          if (!profile || typeof profile !== "object") throw new NightcutError("VALIDATION", { status: 422 });
-          for (const key of Object.keys(profile)) {
-            if (!allowed.includes(key)) throw new NightcutError("VALIDATION", { status: 422, message: `Unknown profile field ${key}.` });
-          }
-          db.prepare("DELETE FROM profile").run();
-          db.prepare("INSERT INTO profile (id, json, updated_at) VALUES ('owner', ?, ?)").run(JSON.stringify(profile), nowIso());
-          json(res, 200, { profile, updatedAt: nowIso() });
+          const input = body.profile;
+          if (!input || typeof input !== "object" || Array.isArray(input)) throw new NightcutError("VALIDATION", { status: 422 });
+          const profile = parseProfile(input as Record<string, unknown>);
+          immediate(db, () => {
+            db.prepare("DELETE FROM profile").run();
+            db.prepare("INSERT INTO profile (id, json, updated_at) VALUES ('owner', ?, ?)").run(JSON.stringify(profile), nowIso());
+          });
+          json(res, 200, { profile: readCreatorProfile(db), updatedAt: nowIso() });
           return true;
         }
       }
@@ -777,12 +1026,23 @@ export const createApi = (deps: ApiDeps) => {
       // ---- briefs and jobs ----------------------------------------------------
       const briefMatch = /^\/api\/v1\/projects\/([A-Za-z0-9_-]+)\/briefs$/.exec(path);
       if (briefMatch && method === "POST") {
-        const body = (await readBody(req)) as { versionId?: unknown; allowApprovedTakeSwap?: unknown; consent?: unknown };
+        const body = (await readBody(req)) as {
+          versionId?: unknown;
+          allowApprovedTakeSwap?: unknown;
+          consent?: unknown;
+          maxRenderMinutes?: unknown;
+        };
         if (body.consent !== true) {
           throw new NightcutError("VALIDATION", { status: 422, message: "Provider sharing consent is required before a brief is created." });
         }
         if (typeof body.versionId !== "string") throw new NightcutError("VALIDATION", { status: 422, message: "versionId is required." });
-        const brief = buildBrief(deps, body.versionId, { allowApprovedTakeSwap: body.allowApprovedTakeSwap === true });
+        if (body.maxRenderMinutes !== undefined && (typeof body.maxRenderMinutes !== "number" || !Number.isFinite(body.maxRenderMinutes))) {
+          throw new NightcutError("VALIDATION", { status: 422, message: "maxRenderMinutes must be a number." });
+        }
+        const brief = buildBrief(deps, briefMatch[1]!, body.versionId, {
+          allowApprovedTakeSwap: body.allowApprovedTakeSwap === true,
+          ...(typeof body.maxRenderMinutes === "number" ? { maxRenderMinutes: body.maxRenderMinutes } : {}),
+        });
         json(res, 201, { briefId: brief.briefId, hash: brief.hash, snapshot: brief.snapshot });
         return true;
       }
@@ -823,7 +1083,8 @@ export const createApi = (deps: ApiDeps) => {
 
       if (path === "/api/v1/jobs" && method === "GET") {
         const state = url.searchParams.get("state");
-        const limit = Math.min(100, Math.max(1, Number(url.searchParams.get("limit") ?? 25)));
+        const requested = Math.trunc(Number(url.searchParams.get("limit") ?? 25));
+        const limit = Number.isFinite(requested) ? Math.min(100, Math.max(1, requested)) : 25;
         const rows = db
           .prepare(
             `SELECT id FROM jobs ${state ? "WHERE state = ?" : ""} ORDER BY created_at DESC, id DESC LIMIT ?`,
@@ -902,8 +1163,13 @@ export const createApi = (deps: ApiDeps) => {
           const delivery = db.prepare("SELECT report_blob_sha256 FROM deliveries WHERE job_id = ?").get(jobId) as
             | { report_blob_sha256: string }
             | undefined;
-          if (!delivery) throw new NightcutError("NOT_FOUND", { message: "This production has no report yet." });
-          const content = await deps.blobs.read(delivery.report_blob_sha256);
+          // A production blocked at final verification still has a report to read.
+          const blocked = db
+            .prepare("SELECT blob_sha256 FROM artifacts WHERE job_id = ? AND kind = 'blocked_report' ORDER BY created_at DESC, rowid DESC LIMIT 1")
+            .get(jobId) as { blob_sha256: string } | undefined;
+          const hash = delivery?.report_blob_sha256 ?? blocked?.blob_sha256;
+          if (!hash) throw new NightcutError("NOT_FOUND", { message: "This production has no report yet." });
+          const content = await deps.blobs.read(hash);
           res.writeHead(200, { "content-type": "application/json; charset=utf-8", "cache-control": "private, no-store" });
           res.end(content);
           return true;
@@ -911,15 +1177,24 @@ export const createApi = (deps: ApiDeps) => {
 
         if (sub === "pause" && method === "POST") {
           const state = String(job.state);
-          if (["DELIVERED", "CANCELLED", "FAILED"].includes(state)) {
+          if (state === "PAUSED") {
+            json(res, 202, jobDto(db, jobId));
+            return true;
+          }
+          if (!PAUSABLE_STATES.includes(state)) {
             throw new NightcutError("CONFLICT", { message: `Cannot pause a production in ${state}.` });
           }
-          if (state === "QUEUED") {
-            db.prepare("UPDATE jobs SET state='PAUSED', phase='paused_by_owner', desired_control=NULL, updated_at=?, row_version=row_version+1 WHERE id=?").run(nowIso(), jobId);
-          } else {
-            db.prepare("UPDATE jobs SET desired_control='pause', updated_at=?, row_version=row_version+1 WHERE id=?").run(nowIso(), jobId);
-          }
-          appendEvent(db, { jobId, type: "job.control_requested", payload: { control: "pause" }, actor: "OWNER" });
+          immediate(db, () => {
+            // Only a queued job with no worker pauses immediately; a claimed job
+            // gets a flag and pauses at its next safe boundary.
+            const direct = db
+              .prepare("UPDATE jobs SET state='PAUSED', phase='paused_by_owner', desired_control=NULL, updated_at=?, row_version=row_version+1 WHERE id=? AND state='QUEUED' AND worker_id IS NULL")
+              .run(nowIso(), jobId);
+            if (Number(direct.changes) === 0) {
+              db.prepare("UPDATE jobs SET desired_control='pause', updated_at=?, row_version=row_version+1 WHERE id=?").run(nowIso(), jobId);
+            }
+            appendEvent(db, { jobId, type: "job.control_requested", payload: { control: "pause" }, actor: "OWNER" });
+          });
           json(res, 202, jobDto(db, jobId));
           return true;
         }
@@ -928,7 +1203,7 @@ export const createApi = (deps: ApiDeps) => {
           if (job.state !== "PAUSED" && job.state !== "NEEDS_INPUT") {
             throw new NightcutError("CONFLICT", { message: "Only a paused or waiting production can resume." });
           }
-          db.prepare("UPDATE jobs SET state='QUEUED', phase='resumed', desired_control=NULL, failure_code=NULL, failure_message=NULL, updated_at=?, row_version=row_version+1 WHERE id=?").run(nowIso(), jobId);
+          requeue(db, jobId, "resumed");
           appendEvent(db, { jobId, type: "job.state", payload: { state: "QUEUED", reason: "owner_resume" }, actor: "OWNER" });
           json(res, 202, jobDto(db, jobId));
           return true;
@@ -936,27 +1211,40 @@ export const createApi = (deps: ApiDeps) => {
 
         if (sub === "cancel" && method === "POST") {
           const state = String(job.state);
-          if (state === "DELIVERED") throw new NightcutError("CONFLICT", { message: "This production already delivered; cancel is not possible." });
-          if (["CANCELLED"].includes(state)) {
+          if (state === "CANCELLED") {
             json(res, 202, jobDto(db, jobId));
             return true;
           }
-          db.prepare("UPDATE jobs SET desired_control='cancel', updated_at=?, row_version=row_version+1 WHERE id=?").run(nowIso(), jobId);
-          if (!job.worker_id) {
-            db.prepare("UPDATE jobs SET state='CANCELLED', terminal_at=?, updated_at=? WHERE id=?").run(nowIso(), nowIso(), jobId);
+          if (state === "DELIVERED" || state === "FAILED") {
+            throw new NightcutError("CONFLICT", { message: `This production already finished as ${state}; cancel is not possible.` });
           }
-          appendEvent(db, { jobId, type: "job.control_requested", payload: { control: "cancel" }, actor: "OWNER" });
+          immediate(db, () => {
+            // Read again under the write lock: a worker may have just claimed it.
+            const fresh = db.prepare("SELECT state, worker_id FROM jobs WHERE id = ?").get(jobId) as {
+              state: string;
+              worker_id: string | null;
+            };
+            if (fresh.state === "DELIVERED" || fresh.state === "FAILED") {
+              throw new NightcutError("CONFLICT", { message: `This production already finished as ${fresh.state}; cancel is not possible.` });
+            }
+            if (fresh.state === "PAUSED" || fresh.state === "NEEDS_INPUT" || !fresh.worker_id) cancelNow(db, jobId);
+            else db.prepare("UPDATE jobs SET desired_control='cancel', updated_at=?, row_version=row_version+1 WHERE id=?").run(nowIso(), jobId);
+            appendEvent(db, { jobId, type: "job.control_requested", payload: { control: "cancel" }, actor: "OWNER" });
+          });
           json(res, 202, jobDto(db, jobId));
           return true;
         }
 
         if (sub === "retry" && method === "POST") {
+          if (job.state !== "FAILED" && job.state !== "CANCELLED") {
+            throw new NightcutError("CONFLICT", { message: "Only a failed or cancelled production can be retried." });
+          }
           const briefId = job.brief_id as string;
           const brief = db.prepare("SELECT hash FROM briefs WHERE id = ?").get(briefId) as { hash: string } | undefined;
           if (!brief) throw new NightcutError("NOT_FOUND");
           const result = startJob(deps, briefId, brief.hash);
           appendEvent(db, { jobId: result.jobId, type: "job.state", payload: { state: "QUEUED", retryOf: jobId }, actor: "OWNER" });
-          json(res, 202, result);
+          json(res, 202, { ...result, url: `/app/productions/${result.jobId}` });
           return true;
         }
 
@@ -972,45 +1260,65 @@ export const createApi = (deps: ApiDeps) => {
           if (typeof body.findingId !== "string" || typeof body.decision !== "string" || !allowed.includes(body.decision)) {
             throw new NightcutError("VALIDATION", { status: 422, message: "findingId and a supported decision are required." });
           }
-          if (typeof body.generation === "number" && body.generation !== job.generation) {
+          // Re-read after the body arrived: the production may have moved on.
+          const current = db.prepare("SELECT state, generation FROM jobs WHERE id = ?").get(jobId) as
+            | { state: string; generation: number }
+            | undefined;
+          if (!current) throw new NightcutError("NOT_FOUND");
+          if (current.state !== "NEEDS_INPUT") {
+            throw new NightcutError("CONFLICT", { message: "Only a production that needs input accepts a review decision." });
+          }
+          if (typeof body.generation === "number" && body.generation !== current.generation) {
             throw new NightcutError("CONFLICT", { message: "This production changed. Reload before deciding." });
           }
           const finding = db
-            .prepare("SELECT f.*, s.id AS scene_row_id, s.scene_id AS scene_key FROM findings f LEFT JOIN job_scenes s ON s.id = f.scene_id WHERE f.id = ? AND f.job_id = ?")
+            .prepare("SELECT f.*, s.id AS scene_row_id, s.scene_id AS scene_key FROM findings f LEFT JOIN job_scenes s ON s.id = f.scene_id WHERE f.id = ? AND f.job_id = ? AND f.status = 'OPEN'")
             .get(body.findingId, jobId) as
             | { id: string; scene_row_id: string | null; scene_key: string | null; code: string }
             | undefined;
-          if (!finding) throw new NightcutError("NOT_FOUND", { message: "That finding is not part of this production." });
+          if (!finding) throw new NightcutError("NOT_FOUND", { message: "That finding is not open on this production." });
+          const reason = typeof body.reason === "string" ? body.reason.trim().slice(0, 500) : "";
+          if ((body.decision === "APPROVE_TAKE" || body.decision === "CONFIRM_ASR") && reason === "") {
+            throw new NightcutError("VALIDATION", { status: 422, message: "A reason is required for this decision." });
+          }
 
           if (body.decision === "APPROVE_TAKE") {
-            if (typeof body.assetId !== "string" || typeof body.reason !== "string" || body.reason.trim() === "") {
-              throw new NightcutError("VALIDATION", { status: 422, message: "assetId and a reason are required for this decision." });
+            if (typeof body.assetId !== "string") {
+              throw new NightcutError("VALIDATION", { status: 422, message: "assetId is required for this decision." });
             }
             if (!finding.scene_row_id || !finding.scene_key) {
               throw new NightcutError("VALIDATION", { status: 422, message: "This finding is not attached to a scene." });
             }
-            ownerApproveTake(deps, { jobId, sceneRowId: finding.scene_row_id, assetId: body.assetId, findingId: finding.id, reason: body.reason });
+            ownerApproveTake(deps, { jobId, sceneRowId: finding.scene_row_id, assetId: body.assetId, findingId: finding.id, reason });
+          } else if (body.decision === "CONFIRM_ASR") {
+            ownerConfirmTranscript(deps, { jobId, findingId: finding.id, reason });
           } else {
             db.prepare(
               `INSERT INTO decisions (id, job_id, generation, finding_id, actor, proposal_json, validation_status, action, outcome, evidence_json, created_at)
-               VALUES (?,?,?,?, 'OWNER', ?, 'VALID', ?, 'RECORDED', ?, ?)`,
+               VALUES (?,?,?,?, 'OWNER', ?, 'VALID', ?, 'EXECUTED', ?, ?)`,
             ).run(
               newId("dec"),
               jobId,
-              Number(job.generation),
+              current.generation,
               finding.id,
-              JSON.stringify({ decision: body.decision, reason: body.reason ?? null }),
+              JSON.stringify({ decision: body.decision, reason }),
               body.decision,
-              JSON.stringify({ findingCode: finding.code }),
+              JSON.stringify({ findingCode: finding.code, reason }),
               nowIso(),
             );
           }
 
-          db.prepare("UPDATE findings SET status = 'RESOLVED' WHERE id = ?").run(finding.id);
-          db.prepare(
-            "UPDATE jobs SET state='QUEUED', phase='owner_decision', desired_control=NULL, failure_code=NULL, failure_message=NULL, updated_at=?, row_version=row_version+1 WHERE id=?",
-          ).run(nowIso(), jobId);
-          appendEvent(db, { jobId, type: "decision.executed", payload: { actor: "OWNER", decision: body.decision, findingId: finding.id }, actor: "OWNER" });
+          // Rejecting, or revising the brief, ends this production. A revision is
+          // a new brief, because the frozen one cannot change.
+          const stops = body.decision === "REJECT" || body.decision === "REVISE_BRIEF";
+          immediate(db, () => {
+            if (stops) cancelNow(db, jobId);
+            else {
+              db.prepare("UPDATE findings SET status = 'RESOLVED' WHERE id = ?").run(finding.id);
+              requeue(db, jobId, "owner_decision");
+            }
+            appendEvent(db, { jobId, type: "decision.executed", payload: { actor: "OWNER", decision: body.decision, findingId: finding.id }, actor: "OWNER" });
+          });
           json(res, 202, jobDto(db, jobId));
           return true;
         }
@@ -1018,13 +1326,11 @@ export const createApi = (deps: ApiDeps) => {
 
       const deleteJob = /^\/api\/v1\/jobs\/([A-Za-z0-9_-]+)$/.exec(path);
       if (deleteJob && method === "DELETE") {
-        const job = db.prepare("SELECT state FROM jobs WHERE id = ?").get(deleteJob[1]!) as { state: string } | undefined;
-        if (!job) throw new NightcutError("NOT_FOUND");
-        if (!["DELIVERED", "CANCELLED", "FAILED"].includes(job.state)) {
-          throw new NightcutError("CONFLICT", { message: "Only a finished production can be deleted." });
+        const body = (await readBody(req)) as { confirm?: unknown };
+        if (body.confirm !== "DELETE") {
+          throw new NightcutError("VALIDATION", { status: 422, message: 'Deletion is permanent. Send {"confirm":"DELETE"}.' });
         }
-        db.prepare("UPDATE jobs SET state='CANCELLED', terminal_at=? WHERE id=?").run(nowIso(), deleteJob[1]!);
-        json(res, 200, { deleted: true });
+        json(res, 200, await deleteProduction({ ...deps, connectors: deps.getConnectors() }, deleteJob[1]!));
         return true;
       }
 
@@ -1076,6 +1382,7 @@ export const createApi = (deps: ApiDeps) => {
             { kind: "vtt", sha256: row.vtt_blob_sha256, url: `/api/v1/artifacts/${row.vtt_blob_sha256}/content` },
             { kind: "report.json", sha256: row.report_blob_sha256, url: `/api/v1/artifacts/${row.report_blob_sha256}/content` },
             { kind: "report.html", sha256: row.report_blob_sha256, url: `/api/v1/deliveries/${row.id}/report.html` },
+            ...checksumFile(row.manifest_json as string),
           ],
         });
         return true;
@@ -1084,26 +1391,27 @@ export const createApi = (deps: ApiDeps) => {
       const artifactMatch = /^\/api\/v1\/artifacts\/([a-f0-9]{64})\/content$/.exec(path);
       if (artifactMatch && method === "GET") {
         const hash = artifactMatch[1]!;
-        const blob = db.prepare("SELECT relative_path, media_type FROM blobs WHERE sha256 = ?").get(hash) as
-          | { relative_path: string; media_type: string }
-          | undefined;
-        if (!blob) throw new NightcutError("NOT_FOUND");
-        const kind = hash === (db.prepare("SELECT srt_blob_sha256 AS h FROM deliveries WHERE srt_blob_sha256 = ? LIMIT 1").get(hash) as { h?: string })?.h
-          ? "application/x-subrip"
-          : hash === (db.prepare("SELECT vtt_blob_sha256 AS h FROM deliveries WHERE vtt_blob_sha256 = ? LIMIT 1").get(hash) as { h?: string })?.h
-            ? "text/vtt"
-            : blob.media_type;
-        await serveFile(res, join(directories(config.dataDir).blobs, blob.relative_path.replace(/^sha256\//, "")), req, kind, hash);
+        const artifact = describeArtifact(db, hash);
+        if (!artifact) throw new NightcutError("NOT_FOUND");
+        await serveFile(res, deps.blobs.pathFor(hash), req, artifact.mediaType, hash, artifact.filename);
         return true;
       }
 
       // ---- connections --------------------------------------------------------
       if (path === "/api/v1/connections" && method === "GET") {
-        const connectors = deps.getConnectors();
+        const { discovery, ollama, assemblyai } = deps.getConnectors();
         const checks = db
           .prepare("SELECT provider, status, checked_at, elapsed_ms, error_code, detail_json FROM connection_checks ORDER BY checked_at DESC LIMIT 10")
           .all() as Record<string, unknown>[];
-        json(res, 200, { connectors, checks, worker: workerHeartbeat(config) });
+        // Status only: client objects never leave the server.
+        const connectors = { discovery, ollama: { status: ollama.status }, assemblyai: { status: assemblyai.status } };
+        json(res, 200, {
+          connectors,
+          summary: connectorSummary(db, deps.getConnectors()),
+          providerMode: config.providerMode,
+          checks,
+          worker: workerHeartbeat(config),
+        });
         return true;
       }
 
@@ -1120,28 +1428,30 @@ export const createApi = (deps: ApiDeps) => {
             if (!connectors.ollama.client) throw new NightcutError("CONNECTOR_UNAVAILABLE", { message: connectors.ollama.status.detail });
             const models = await connectors.ollama.client.listModels();
             status = "VERIFIED";
-            detail = { models: models.length, sample: models.slice(0, 5).map((model) => model.name) };
-          } else if (!connectors.assemblyai.client) {
-            throw new NightcutError("CONNECTOR_UNAVAILABLE", { message: connectors.assemblyai.status.detail });
+            detail = {
+              scope: `Model listing only (GET /api/tags returned ${models.length} models). No inference was run.`,
+              transport: connectors.ollama.status.transport,
+              sample: models.slice(0, 5).map((model) => model.name),
+            };
+          } else if (connectors.assemblyai.status.transport !== "gateway" || !connectors.assemblyai.client) {
+            // Only the connector is tested here; a direct owner key is never used for it.
+            throw new NightcutError("CONNECTOR_UNAVAILABLE", { message: "No AssemblyAI connector is authorized for this Sprite." });
           } else {
             // A malformed-id lookup is a real, unbilled authorization probe:
             // 404 proves the credential reached AssemblyAI; 401/403 proves it did not.
             try {
               await connectors.assemblyai.client.getTranscript("00000000-0000-0000-0000-000000000000");
-              status = "VERIFIED";
             } catch (error) {
-              const httpStatus = (error as { status?: number | null }).status ?? null;
-              if (httpStatus === 404) {
-                status = "VERIFIED";
-                detail = { probe: "transcript lookup returned 404 for a synthetic id, which means the credential is accepted" };
-              } else {
-                throw error;
-              }
+              if ((error as { status?: number | null }).status !== 404) throw error;
             }
-            detail = { ...(detail as object | null), transport: connectors.assemblyai.status.transport };
+            status = "VERIFIED";
+            detail = {
+              scope: "Authorization probe only (a lookup of a synthetic transcript id). No audio was transcribed.",
+              transport: connectors.assemblyai.status.transport,
+            };
           }
         } catch (error) {
-          status = "FAILED";
+          status = "UNAVAILABLE";
           errorCode = error instanceof NightcutError ? error.code : "INTERNAL";
           detail = { detail: describeGatewayError(error) };
         }
@@ -1162,6 +1472,7 @@ export const createApi = (deps: ApiDeps) => {
         json(res, 200, {
           effective: {
             maxJobMinutes: config.limits.maxJobMinutes,
+            maxRenderMinutes: config.limits.maxJobMinutes,
             maxAttemptsPerChunk: config.limits.maxAttemptsPerChunk,
             maxRepairCycles: config.limits.maxRepairCycles,
             maxJobRepairs: config.limits.maxJobRepairs,
@@ -1171,7 +1482,7 @@ export const createApi = (deps: ApiDeps) => {
           },
           saved: settings ? JSON.parse(settings.value) : null,
           usage: Object.fromEntries(usage.map((entry) => [entry.metric, entry.total])),
-          note: "Saved values apply to future productions only. Hard limits are enforced by the worker.",
+          note: "The render budget is frozen into each brief; a brief may ask for less than the global maximum. Hard limits are enforced by the worker.",
         });
         return true;
       }

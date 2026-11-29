@@ -9,3 +9,15 @@ out/
 node_modules/
 .freebuff/
 data/
+
+# Media output, local databases and key material never belong in the repository.
+*.mp4
+*.webm
+*.sqlite
+*.sqlite-*
+*.pem
+*.key
+*.p12
+*.pfx
+.sprites/
+.claude/

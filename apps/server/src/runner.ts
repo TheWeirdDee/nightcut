@@ -40,6 +40,15 @@ export type RenderOptions = {
   onSpawn?: (pid: number) => void;
   noProgressTimeoutMs?: number;
   deadlineMs?: number;
+  /** Polled while rendering; returning true kills the renderer (cancel, lost lease). */
+  shouldAbort?: () => boolean;
+};
+
+const activeKills = new Set<() => void>();
+
+/** Stops every renderer this process started. Used on worker shutdown. */
+export const killActiveRenders = (): void => {
+  for (const kill of activeKills) kill();
 };
 
 const SCRIPT = "scripts/render-range.mjs";
@@ -76,8 +85,29 @@ export const renderRange = (options: RenderOptions): Promise<RenderOutcome> =>
       }
     };
 
+    const killNow = () => killTree("SIGKILL");
+    activeKills.add(killNow);
+
     const watchdog = setInterval(() => {
       if (settled) return;
+      let abort = false;
+      try {
+        abort = options.shouldAbort?.() === true;
+      } catch {
+        /* a busy database is not a reason to kill a healthy render */
+      }
+      if (abort) {
+        killNow();
+        finish({
+          ok: false,
+          classification: "RENDER_ABORTED",
+          details: "The render was stopped before it completed.",
+          code: null,
+          exitCode: null,
+          events,
+        });
+        return;
+      }
       if (Date.now() - lastProgressAt > (options.noProgressTimeoutMs ?? 120_000)) {
         killTree("SIGKILL");
         finish({
@@ -89,7 +119,7 @@ export const renderRange = (options: RenderOptions): Promise<RenderOutcome> =>
           events,
         });
       }
-    }, 5_000);
+    }, 1_000);
 
     const deadlineMs = Math.min(2_000_000_000, Math.max(60_000, options.deadlineMs ?? 30 * 60_000));
     if (deadlineMs !== (options.deadlineMs ?? 30 * 60_000)) {
@@ -111,6 +141,7 @@ export const renderRange = (options: RenderOptions): Promise<RenderOutcome> =>
     const finish = (outcome: RenderOutcome) => {
       if (settled) return;
       settled = true;
+      activeKills.delete(killNow);
       clearInterval(watchdog);
       clearTimeout(deadline);
       resolve(outcome);
@@ -183,6 +214,10 @@ export const renderRange = (options: RenderOptions): Promise<RenderOutcome> =>
       });
     });
 
+    // A child that dies before reading its request must not crash the worker.
+    child.stdin.on("error", (error) => {
+      stderr += `\n[runner stdin] ${error.message}`;
+    });
     child.stdin.end(JSON.stringify(options.request));
   });
 
@@ -199,4 +234,5 @@ export const DETERMINISTIC_CLASSIFICATIONS = new Set([
   "PROPS_REJECTED",
   "BAD_REQUEST",
   "BAD_RANGE",
+  "DISK_LOW",
 ]);

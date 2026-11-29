@@ -10,9 +10,12 @@ const root = document.getElementById("root");
 
 const state = {
   session: null,
-  route: { path: location.pathname, params: null },
+  /** The one open event stream and the events it has delivered. */
   stream: null,
   refreshTimer: null,
+  /** Path of the last view drawn, so a refresh does not move the page. */
+  drawnPath: null,
+  renderSequence: 0,
 };
 
 // ---------------------------------------------------------------- DOM helpers
@@ -48,7 +51,8 @@ const badge = (text, tone = "neutral") =>
 const stateTone = (value) => {
   if (["DELIVERED", "PASS", "VERIFIED", "SUCCEEDED", "COMPLETE"].includes(value)) return "success";
   if (["FAILED", "FAIL", "CANCELLED", "REJECTED"].includes(value)) return "error";
-  if (["NEEDS_INPUT", "UNCERTAIN", "WARN", "PAUSED", "PAUSING"].includes(value)) return "warning";
+  if (["NEEDS_INPUT", "UNCERTAIN", "WARN", "HUMAN_CONFIRMED", "SIMULATED", "SIMULATED MATCH", "UNAVAILABLE", "PAUSED", "PAUSING"].includes(value)) return "warning";
+  if (value === "VERIFIED") return "success";
   if (["RENDERING", "VERIFYING", "REPAIRING", "ASSEMBLING", "FINAL_VERIFYING", "PREPARING", "QUEUED", "BACKING_UP"].includes(value)) return "accent";
   return "neutral";
 };
@@ -129,7 +133,6 @@ class ApiError extends Error {
     this.code = error?.code ?? "INTERNAL";
     this.action = error?.action ?? null;
     this.fieldErrors = error?.fieldErrors ?? [];
-    this.detail = error?.detail ?? null;
     this.status = status;
   }
 }
@@ -148,7 +151,13 @@ const api = async (path, options = {}) => {
     credentials: "same-origin",
   });
   const text = await response.text();
-  const parsed = text ? JSON.parse(text) : null;
+  let parsed = null;
+  try {
+    parsed = text ? JSON.parse(text) : null;
+  } catch {
+    // A proxy error page is not JSON; report the status instead of a parse error.
+    throw new ApiError({ message: `The server returned an unreadable response (HTTP ${response.status}).` }, response.status);
+  }
   if (!response.ok) throw new ApiError(parsed?.error, response.status);
   return parsed?.data ?? parsed;
 };
@@ -157,9 +166,8 @@ const errorPanel = (error) => {
   const panel = el(
     "div",
     { class: "alert error", role: "alert" },
-    el("strong", { text: `${error.code}: ${error.message}` }),
+    el("strong", { text: error.code ? `${error.code}: ${error.message}` : error.message }),
     error.action ? el("p", { text: error.action }) : null,
-    error.detail ? el("p", { class: "mono-line", text: error.detail }) : null,
   );
   if (error.fieldErrors?.length) {
     panel.append(
@@ -181,17 +189,20 @@ const formError = (node, error) => {
 // -------------------------------------------------------------------- router
 
 const navigate = (path, options = {}) => {
-  if (path === location.pathname) return;
+  if (path === location.pathname + location.hash) return;
   history[options.replace ? "replaceState" : "pushState"]({}, "", path);
   void render();
 };
 
 document.addEventListener("click", (event) => {
+  // Let the browser handle new-tab and download gestures.
+  if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
   const anchor = event.target.closest("a");
   if (!anchor) return;
   if (anchor.target === "_blank" || anchor.hasAttribute("download")) return;
   const href = anchor.getAttribute("href");
-  if (!href || !href.startsWith("/") || href.startsWith("//")) return;
+  // API links are files served by the server, not screens of this app.
+  if (!href || !href.startsWith("/") || href.startsWith("//") || href.startsWith("/api/")) return;
   event.preventDefault();
   navigate(href);
 });
@@ -209,6 +220,12 @@ const loadSession = async (force = false) => {
 };
 
 // ------------------------------------------------------------------ layouts
+
+const SIMULATED_SHORT = "No speech recognition or model runs. Narration results come from a fixture and do not verify the audio. Rendering, media checks and delivery are real.";
+
+/** Shown wherever a simulation could otherwise be mistaken for a provider result. */
+const simulatedBanner = (title = "Simulated provider mode") =>
+  el("div", { class: "alert warning simulated-banner", role: "note" }, el("strong", { text: title }), el("p", { text: SIMULATED_SHORT }));
 
 const navItems = () => [
   { href: "/app", label: "Overview" },
@@ -272,7 +289,9 @@ const shell = (activeHref, title, content) => {
     el("div", { class: "topbar-right" }, el("a", { class: "small", href: "/app/settings/connections" }, "Connections")),
   );
 
-  return el("div", { class: "shell" }, sidebar, el("main", { class: "main", id: "main" }, topbar, content));
+  const banner =
+    state.session?.providerMode === "simulated" ? el("div", { class: "mode-strip" }, simulatedBanner()) : null;
+  return el("div", { class: "shell" }, sidebar, el("main", { class: "main", id: "main" }, topbar, banner, content));
 };
 
 const publicLayout = (content) =>
@@ -287,12 +306,13 @@ const publicLayout = (content) =>
         "div",
         { class: "links" },
         el("a", { href: "/#how" }, "How it works"),
-        el("a", { href: "/demo" }, "Live sample"),
+        el("a", { href: "/demo" }, "Sample scenarios"),
         el("a", { href: "/docs" }, "Documentation"),
         el("a", { href: "/status" }, "Status"),
         el("a", { class: "button primary", href: "/app" }, "Open production workspace"),
       ),
     ),
+    state.session?.providerMode === "simulated" ? simulatedBanner("This deployment runs in simulated provider mode") : null,
     content,
     el(
       "footer",
@@ -342,7 +362,7 @@ const landing = async () => {
           "div",
           { class: "cta" },
           el("a", { class: "button primary", href: "/app" }, "Open production workspace"),
-          el("a", { class: "button", href: "/demo" }, "Try a live sample"),
+          el("a", { class: "button", href: "/demo" }, "See the sample scenarios"),
           el("a", { class: "button ghost", href: "/docs" }, "Read the setup docs"),
         ),
         el("p", { class: "small muted", style: "margin-top:18px", text: "For structured Remotion projects. Creative decisions stay with you." }),
@@ -557,7 +577,7 @@ const overview = async () => {
         } catch (error) {
           button.disabled = false;
           button.textContent = "Register sample project";
-          alert(`${error.code}: ${error.message}`);
+          button.after(errorPanel(error));
         }
       },
     },
@@ -571,7 +591,7 @@ const overview = async () => {
     el(
       "dl",
       { class: "stats" },
-      el("div", { class: "stat" }, el("dt", { text: "Active productions" }), el("dd", { text: data.activeJobs.length })),
+      el("div", { class: "stat" }, el("dt", { text: "Active productions" }), el("dd", { text: data.activeCount })),
       el("div", { class: "stat" }, el("dt", { text: "Waiting for you" }), el("dd", { text: data.waitingDecisions })),
       el("div", { class: "stat" }, el("dt", { text: "Deliveries" }), el("dd", { text: data.deliveryCount })),
       el("div", { class: "stat" }, el("dt", { text: "Projects" }), el("dd", { text: data.projects })),
@@ -650,7 +670,7 @@ const importPanel = () => {
 
   return panel(
     "Import a project",
-    el("p", { class: "small muted", text: "Browser imports are limited to a validated manifest and allowlisted media for a reviewed source. Code registration stays with the operator CLI." }),
+    el("p", { class: "small muted", text: "Imports are limited to a manifest for the reviewed renderer source: same composition, frame rate and size, using only its bundled takes. There is no media upload." }),
     el(
       "form",
       {
@@ -722,7 +742,11 @@ const projectDetail = async (id) => {
       onclick: async (event) => {
         const button = event.currentTarget;
         clear(note);
-        if (!confirm("Start production?\n\nThe approved brief freezes the source, script, takes and output settings. Rendered audio is sent to AssemblyAI and bounded redacted diagnostics to the model provider.")) return;
+        const sharing =
+          state.session?.providerMode === "simulated"
+            ? "Simulated provider mode: nothing is sent to a provider and narration is not verified."
+            : "Rendered audio is sent to AssemblyAI and bounded redacted diagnostics to the model provider.";
+        if (!confirm(`Start production?\n\nThe approved brief freezes the source, script, takes and output settings. ${sharing}`)) return;
         button.disabled = true;
         button.textContent = "Checking resources…";
         try {
@@ -873,44 +897,61 @@ const productions = async () => {
 const eventLine = (event) => {
   const payload = event.payload ?? {};
   const detail =
-    event.event_type === "chunk.progress"
+    event.type === "chunk.progress"
       ? `frame ${payload.renderedFrames}/${payload.totalFrames}`
-      : event.event_type === "artifact.committed"
+      : event.type === "artifact.committed"
         ? `sha256 ${short(payload.sha256, 10)} · ${payload.frames} frames`
-        : event.event_type === "scene.state"
+        : event.type === "scene.state"
           ? `${payload.sceneId}: ${payload.status} · WER ${payload.wer}`
-          : event.event_type === "job.state"
+          : event.type === "job.state"
             ? `${payload.state}${payload.failureCode ? ` (${payload.failureCode})` : ""}`
-            : event.event_type === "finding.opened"
+            : event.type === "finding.opened"
               ? `${payload.code} · ${payload.severity}`
-              : event.event_type === "decision.validated" || event.event_type === "decision.executed"
-                ? `${payload.action ?? payload.outcome ?? ""} ${payload.summary ?? ""}`
+              : event.type === "decision.validated" || event.type === "decision.executed"
+                ? `${payload.action ?? payload.decision ?? ""} ${payload.summary ?? ""}`
                 : Object.keys(payload).length
                   ? JSON.stringify(payload).slice(0, 160)
                   : "";
   return el(
     "div",
     {},
-    el("b", { text: event.event_type }),
+    el("b", { text: event.type }),
     ` · ${new Date(event.occurredAt).toLocaleTimeString()}${detail ? ` · ${detail}` : ""}`,
   );
 };
 
+/** The stage a stopped production had reached, from the phase it recorded. */
+const PHASE_STAGE = {
+  planning: "PREPARING",
+  scene_rendering: "RENDERING",
+  render_rejected: "RENDERING",
+  render_repair_required: "RENDERING",
+  budget_exceeded: "RENDERING",
+  disk_low: "RENDERING",
+  narration_review: "VERIFYING",
+  narration_unverified: "VERIFYING",
+  no_approved_replacement: "VERIFYING",
+  final_narration_unverified: "FINAL_VERIFYING",
+  final_verification_failed: "FINAL_VERIFYING",
+};
+
 const milestoneList = (job) => {
   const order = ["PREPARING", "RENDERING", "VERIFYING", "ASSEMBLING", "FINAL_VERIFYING", "BACKING_UP", "DELIVERED"];
-  const currentIndex = order.indexOf(job.state);
   const failed = ["FAILED", "NEEDS_INPUT"].includes(job.state);
+  const reached = job.state === "REPAIRING" ? "VERIFYING" : failed ? (PHASE_STAGE[job.phase] ?? "PREPARING") : job.state;
+  const currentIndex = order.indexOf(reached);
   return el(
     "ol",
     { class: "timeline" },
     order.map((state, index) => {
       const done = currentIndex > index || job.state === "DELIVERED";
-      const now = currentIndex === index;
+      const stopped = failed && currentIndex === index;
+      const now = !failed && currentIndex === index;
       return el(
         "li",
-        { class: done ? "done" : now ? "now" : failed && index === Math.max(currentIndex, 0) ? "fail" : "" },
+        { class: done ? "done" : stopped ? "fail" : now ? "now" : "" },
         el("span", { class: "node", "aria-hidden": "true" }),
-        el("div", {}, el("div", { class: "label", text: humanState(state) }), el("div", { class: "when", text: done ? "completed" : now ? "in progress" : "pending" })),
+        el("div", {}, el("div", { class: "label", text: humanState(state) }), el("div", { class: "when", text: done ? "completed" : stopped ? "stopped here" : now ? "in progress" : "pending" })),
       );
     }),
   );
@@ -933,24 +974,53 @@ const productionDetail = async (id) => {
 
   const act = (action) => async (event) => {
     const button = event.currentTarget;
+    if (action === "cancel" && !confirm("Stop this production? In-flight provider charges may still apply.")) return;
     button.disabled = true;
     clear(statusBox);
     try {
-      await api(`/api/v1/jobs/${id}/${action}`, { method: "POST", body: {} });
-      await render();
+      const result = await api(`/api/v1/jobs/${id}/${action}`, { method: "POST", body: {} });
+      // A retry is a new production; show that one.
+      if (action === "retry") navigate(result.url);
+      else await render();
     } catch (error) {
       formError(statusBox, error);
       button.disabled = false;
     }
   };
 
+  const remove = async (event) => {
+    const button = event.currentTarget;
+    const typed = prompt(`Permanently delete this production of ${job.projectName}? This removes Nightcut's copies and requests provider cleanup. Type DELETE to confirm.`);
+    if (typed !== "DELETE") return;
+    button.disabled = true;
+    clear(statusBox);
+    try {
+      const result = await api(`/api/v1/jobs/${id}`, { method: "DELETE", body: { confirm: "DELETE" } });
+      if (result.unresolvedProviderTranscripts.length) {
+        alert(`Deleted from Nightcut. The provider did not confirm deletion of: ${result.unresolvedProviderTranscripts.join(", ")}`);
+      }
+      navigate("/app/productions");
+    } catch (error) {
+      formError(statusBox, error);
+      button.disabled = false;
+    }
+  };
+
+  const can = (action) => job.allowedActions.includes(action);
   const controls = [];
-  if (job.allowedActions.includes("pause")) controls.push(el("button", { onclick: act("pause") }, "Pause"));
-  if (job.allowedActions.includes("resume")) controls.push(el("button", { class: "primary", onclick: act("resume") }, "Resume"));
-  if (job.allowedActions.includes("review")) controls.push(el("a", { class: "button primary", href: `/app/productions/${id}/review` }, "Review the decision"));
-  if (job.allowedActions.includes("retry")) controls.push(el("button", { onclick: act("retry") }, "Retry production"));
-  if (job.allowedActions.includes("cancel")) controls.push(el("button", { class: "danger", onclick: act("cancel") }, "Cancel"));
+  if (can("pause")) controls.push(el("button", { onclick: act("pause") }, "Pause"));
+  if (can("review")) controls.push(el("a", { class: "button primary", href: `/app/productions/${id}/review` }, "Review the decision"));
+  if (can("resume")) {
+    controls.push(
+      job.state === "PAUSED"
+        ? el("button", { class: "primary", onclick: act("resume") }, "Resume")
+        : el("button", { onclick: act("resume") }, "Run the checks again"),
+    );
+  }
+  if (can("retry")) controls.push(el("button", { onclick: act("retry") }, "Retry production"));
+  if (can("cancel")) controls.push(el("button", { class: "danger", onclick: act("cancel") }, "Cancel"));
   if (delivery) controls.push(el("a", { class: "button primary", href: `/app/deliveries/${delivery.id}` }, "Open delivery"));
+  if (can("delete")) controls.push(el("button", { class: "danger", onclick: remove }, "Delete"));
 
   const progressFrames = job.activeAttempt?.progress;
   const progressPercent = progressFrames?.totalFrames
@@ -969,7 +1039,19 @@ const productionDetail = async (id) => {
     el(
       "div",
       { class: "panel" },
-      el("div", { class: "row" }, badge(humanState(job.state), stateTone(job.state)), el("span", { class: "muted", text: STATE_COPY[job.state] ?? "" })),
+      el(
+        "div",
+        { class: "row" },
+        badge(humanState(job.state), stateTone(job.state)),
+        job.providerMode === "simulated" ? badge("SIMULATED", "warning") : null,
+        el("span", {
+          class: "muted",
+          text:
+            job.providerMode === "simulated" && job.state === "DELIVERED"
+              ? "Demo delivery ready. Media checks ran on the real export; narration checks were simulated."
+              : (STATE_COPY[job.state] ?? ""),
+        }),
+      ),
       job.failure
         ? el("div", { class: "alert warning", style: "margin-top:12px" }, el("strong", { text: job.failure.code }), el("p", { text: job.failure.message ?? "" }))
         : null,
@@ -1009,9 +1091,13 @@ const productionDetail = async (id) => {
                     el("h4", { text: scene.label }),
                     el("div", { class: "meta", text: `frames ${scene.start_frame}-${scene.end_frame} · take ${scene.active_asset_id ?? "none"}` }),
                     el("div", { class: "text", text: `script: ${scene.expected_text ?? "no narration"}` }),
-                    scene.heard_text ? el("div", { class: "heard", text: `heard: ${scene.heard_text}` }) : null,
+                    scene.heard_text
+                      ? el("div", { class: "heard", text: `${job.providerMode === "simulated" ? "simulated transcript" : "heard"}: ${scene.heard_text}` })
+                      : null,
                   ),
-                  badge(scene.narration_state, stateTone(scene.narration_state)),
+                  job.providerMode === "simulated" && scene.narration_state === "PASS"
+                    ? badge("SIMULATED MATCH", "warning")
+                    : badge(scene.narration_state, stateTone(scene.narration_state)),
                 ),
               ),
             )
@@ -1057,44 +1143,85 @@ const productionDetail = async (id) => {
     panel("Event trace", el("p", { class: "small muted", text: "Durable events in order. Reconnects replay from the last sequence id." }), eventLog),
   );
 
-  // Stream real events, then refresh structured state.
-  if (state.stream) state.stream.close();
-  const stream = new EventSource(`/api/v1/jobs/${id}/events`);
-  state.stream = stream;
-  const append = (event) => {
-    eventLog.append(eventLine(event));
-    if (eventLog.childElementCount > 200) eventLog.firstElementChild?.remove();
-  };
-  for (const type of [
-    "job.state",
-    "chunk.progress",
-    "artifact.committed",
-    "artifact.invalidated",
-    "scene.state",
-    "finding.opened",
-    "decision.validated",
-    "decision.executed",
-    "delivery.ready",
-    "worker.recovered",
-    "hold.status",
-  ]) {
-    stream.addEventListener(type, (message) => {
-      try {
-        append(JSON.parse(message.data));
-      } catch {
-        /* ignore malformed frame */
-      }
-      if (state.refreshTimer) clearTimeout(state.refreshTimer);
-      state.refreshTimer = setTimeout(() => void render(), 600);
-    });
-  }
-  stream.onerror = () => {
-    statusBox.replaceChildren(
-      el("div", { class: "alert info" }, el("strong", { text: "Connection to the event stream dropped." }), el("p", { text: "Nightcut keeps working. The page reconnects automatically and replays missed events." })),
-    );
-  };
+  followEvents(id, job.lastEventId ?? 0, eventLog, statusBox);
 
   return shell("/app/productions", "Production", body);
+};
+
+const EVENT_TYPES = [
+  "job.state",
+  "job.planned",
+  "job.control_requested",
+  "job.assembled",
+  "job.budget_exceeded",
+  "attempt.started",
+  "chunk.progress",
+  "chunk.reused",
+  "chunk.silent_audio_added",
+  "artifact.committed",
+  "artifact.invalidated",
+  "check.completed",
+  "scene.state",
+  "finding.opened",
+  "decision.proposed",
+  "decision.validated",
+  "decision.executed",
+  "policy.retry",
+  "delivery.ready",
+  "worker.recovered",
+  "worker.stopping",
+  "lease.status",
+  "hold.status",
+];
+
+const closeStream = () => {
+  clearTimeout(state.refreshTimer);
+  state.stream?.source.close();
+  state.stream = null;
+};
+
+/**
+ * One event stream per viewed production, kept across redraws. Only an event
+ * newer than the data on screen causes a refresh, so replayed history does not.
+ */
+const followEvents = (jobId, drawnThrough, log, statusBox) => {
+  if (state.stream?.jobId !== jobId) {
+    closeStream();
+    const feed = { jobId, source: new EventSource(`/api/v1/jobs/${jobId}/events`), events: [], seen: 0 };
+    state.stream = feed;
+    const receive = (message) => {
+      if (state.stream !== feed) return;
+      let event;
+      try {
+        event = JSON.parse(message.data);
+      } catch {
+        return;
+      }
+      if (event.sequence <= feed.seen) return;
+      feed.seen = event.sequence;
+      feed.events.push(event);
+      if (feed.events.length > 200) feed.events.shift();
+      feed.append(event);
+      if (event.sequence > feed.drawnThrough) {
+        clearTimeout(state.refreshTimer);
+        state.refreshTimer = setTimeout(() => void render(), 600);
+      }
+    };
+    for (const type of EVENT_TYPES) feed.source.addEventListener(type, receive);
+    feed.source.onerror = () =>
+      feed.status.replaceChildren(
+        el("div", { class: "alert info" }, el("strong", { text: "Connection to the event stream dropped." }), el("p", { text: "Nightcut keeps working. The page reconnects automatically and replays missed events." })),
+      );
+    feed.source.onopen = () => feed.status.replaceChildren();
+  }
+  const feed = state.stream;
+  feed.drawnThrough = drawnThrough;
+  feed.status = statusBox;
+  feed.append = (event) => {
+    log.append(eventLine(event));
+    if (log.childElementCount > 200) log.firstElementChild?.remove();
+  };
+  for (const event of feed.events) feed.append(event);
 };
 
 const reviewScreen = async (id) => {
@@ -1103,79 +1230,98 @@ const reviewScreen = async (id) => {
     api(`/api/v1/jobs/${id}/findings`),
     api(`/api/v1/jobs/${id}/scenes`),
   ]);
-  const finding = findingsData.findings.find((entry) => entry.status === "OPEN") ?? findingsData.findings[0];
-  const scene = finding ? scenesData.scenes.find((entry) => entry.scene_id === finding.scene_key) : null;
-  const message = el("div", {});
+  const back = el("a", { class: "button", href: `/app/productions/${id}` }, "Back to production");
+  const open = job.state === "NEEDS_INPUT" ? findingsData.findings.filter((entry) => entry.status === "OPEN") : [];
+  const takesOf = (entry) => JSON.parse(entry.approved_asset_ids_json ?? "[]");
+  // Prefer a finding the owner can act on: one whose scene has another take.
+  const finding = open.find((entry) => takesOf(entry).some((asset) => asset !== entry.active_asset_id)) ?? open[0];
 
   if (!finding) {
-    return shell("/app/productions", "Review", el("div", { class: "content" }, pageHead("Review", "Nothing needs your input."), empty("No open findings.", "This production has no unresolved check."), el("p", {}, el("a", { href: `/app/productions/${id}` }, "Back to the production"))));
+    return shell("/app/productions", "Review", el("div", { class: "content" }, pageHead("Review", "Nothing needs your input.", [back]), empty("No open findings.", "This production has no unresolved check waiting for a decision.")));
   }
 
-  const approved = scene ? JSON.parse(finding.approved_asset_ids_json ?? "[]") : [];
+  const scene = scenesData.scenes.find((entry) => entry.scene_id === finding.scene_key) ?? null;
+  const message = el("div", {});
+  const approved = scene ? takesOf(finding) : [];
   const alternatives = approved.filter((asset) => asset !== scene?.active_asset_id);
+  const uncertain = ["NARRATION_UNCERTAIN", "FINAL_NARRATION_UNCERTAIN"].includes(finding.code);
   let chosen = alternatives[0] ?? "";
-  const reason = el("input", { placeholder: "Why this take is correct", value: "Owner confirmed the approved take for this scene." });
-  const noReplacement =
-    alternatives.length === 0
-      ? el(
-          "div",
-          { class: "alert warning" },
-          el("strong", { text: "No approved replacement is available." }),
-          el("p", { text: "This scene has one approved take and the brief did not approve another. Starting a new brief with a different approved take is the only way to change it. Nightcut will not generate narration." }),
-        )
-      : null;
+  const reason = el("input", { id: "reason", placeholder: "Why this decision is correct", value: "" });
 
-  const submit = el(
-    "button",
-    {
-      class: "primary",
-      onclick: async (event) => {
-        const button = event.currentTarget;
-        clear(message);
-        if (!chosen) {
-          message.append(errorPanel(Object.assign(new Error("No approved take is available for this scene."), { code: "NO_APPROVED_TAKE", action: "Approve a take in a new brief." })));
-          return;
-        }
-        button.disabled = true;
-        button.textContent = "Saving decision…";
-        try {
-          await api(`/api/v1/jobs/${id}/review`, {
-            method: "POST",
-            body: { findingId: finding.id, decision: "APPROVE_TAKE", assetId: chosen, reason: reason.value, generation: job.generation },
-          });
-          navigate(`/app/productions/${id}`);
-        } catch (error) {
-          formError(message, error);
-          button.disabled = false;
-          button.textContent = "Apply approved take";
-        }
+  const decide = (decision, label, attrs = {}) =>
+    el(
+      "button",
+      {
+        ...attrs,
+        onclick: async (event) => {
+          const button = event.currentTarget;
+          clear(message);
+          if (["APPROVE_TAKE", "CONFIRM_ASR"].includes(decision) && !reason.value.trim()) {
+            message.append(errorPanel({ message: "Write a short reason first. It is stored with the decision." }));
+            reason.focus();
+            return;
+          }
+          if (decision === "REJECT" && !confirm("Reject and cancel this production? Verified work is preserved.")) return;
+          button.disabled = true;
+          try {
+            await api(`/api/v1/jobs/${id}/review`, {
+              method: "POST",
+              body: {
+                findingId: finding.id,
+                decision,
+                ...(decision === "APPROVE_TAKE" ? { assetId: chosen } : {}),
+                reason: reason.value,
+                generation: job.generation,
+              },
+            });
+            navigate(`/app/productions/${id}`);
+          } catch (error) {
+            formError(message, error);
+            button.disabled = false;
+          }
+        },
       },
-    },
-    "Apply approved take and recheck the scene",
-  );
+      label,
+    );
 
   const body = el(
     "div",
     { class: "content" },
-    pageHead("Review", `${job.projectName} · generation ${job.generation} · ${humanState(job.state)}`, [el("a", { class: "button", href: `/app/productions/${id}` }, "Back to production")]),
+    pageHead("Review", `${job.projectName} · generation ${job.generation} · ${humanState(job.state)}`, [back]),
     message,
     el(
       "div",
       { class: "grid cols-2" },
       panel(
         "What was checked",
-        el("dl", { class: "kv" }, el("dt", { text: "Finding" }), el("dd", { text: `${finding.code} (${finding.severity})` }), el("dt", { text: "Scene" }), el("dd", { text: `${finding.scene_label ?? "n/a"} · ${finding.scene_key ?? ""}` }), el("dt", { text: "Confidence" }), el("dd", { text: finding.confidence ? Number(finding.confidence).toFixed(3) : "not reported" }), el("dt", { text: "Transcript" }), el("dd", { class: "mono-line", text: finding.evidence?.transcriptId ?? "not stored" })),
+        el("dl", { class: "kv" }, el("dt", { text: "Finding" }), el("dd", { text: `${finding.code} (${finding.severity})` }), el("dt", { text: "Scene" }), el("dd", { text: finding.scene_key ? `${finding.scene_label} · ${finding.scene_key}` : "whole export" }), el("dt", { text: "Confidence" }), el("dd", { text: finding.confidence ? Number(finding.confidence).toFixed(3) : "not reported" }), el("dt", { text: "Transcript" }), el("dd", { class: "mono-line", text: finding.evidence?.transcriptId ?? "not stored" })),
         el("div", { class: "divider" }),
-        el("p", { class: "small muted", text: "Expected, from the approved brief" }),
-        el("p", { class: "mono-line", style: "color:var(--text)", text: finding.expected ?? "" }),
-        el("p", { class: "small muted", text: "Heard, from the rendered audio" }),
+        finding.expected ? el("p", { class: "small muted", text: "Expected, from the approved brief" }) : null,
+        finding.expected ? el("p", { class: "mono-line", style: "color:var(--text)", text: finding.expected }) : null,
+        el("p", {
+          class: "small muted",
+          text: !finding.expected
+            ? "Observed"
+            : job.providerMode === "simulated"
+              ? "Simulated transcript of this take (no speech recognition ran)"
+              : "Heard, from the rendered audio",
+        }),
         el("p", { class: "mono-line", style: "color:var(--text)", text: finding.observed ?? "" }),
         finding.evidence?.diff ? el("p", { class: "diff", text: finding.evidence.diff }) : null,
       ),
       panel(
-        "Approved takes for this binding",
-        el("p", { class: "small muted", text: "Only takes approved in the brief can be selected. Nightcut never generates or downloads narration." }),
-        noReplacement,
+        "Your decision",
+        approved.length
+          ? el("p", { class: "small muted", text: "Only takes approved in the brief can be selected. Nightcut never generates or downloads narration." })
+          : null,
+        scene && alternatives.length === 0
+          ? el(
+              "div",
+              { class: "alert warning" },
+              el("strong", { text: "No approved replacement is available." }),
+              el("p", { text: "This scene has one approved take. Starting a new brief with a different approved take is the only way to change it." }),
+            )
+          : null,
         el(
           "div",
           { class: "stack" },
@@ -1188,6 +1334,7 @@ const reviewScreen = async (id) => {
                 name: "take",
                 value: asset,
                 checked: asset === chosen,
+                disabled: asset === scene?.active_asset_id,
                 onchange: () => {
                   chosen = asset;
                 },
@@ -1196,8 +1343,18 @@ const reviewScreen = async (id) => {
             ),
           ),
         ),
-        el("div", { class: "field", style: "margin-top:14px" }, el("label", { text: "Reason (stored with the decision)" }), reason),
-        alternatives.length === 0 ? null : submit,
+        el("div", { class: "field", style: "margin-top:14px" }, el("label", { for: "reason", text: "Reason (stored with the decision)" }), reason),
+        el(
+          "div",
+          { class: "row" },
+          alternatives.length ? decide("APPROVE_TAKE", "Apply approved take and recheck", { class: "primary" }) : null,
+          uncertain ? decide("CONFIRM_ASR", "I listened: the take is correct") : null,
+          decide("RETRY_CONNECTION", "Run the checks again"),
+          decide("REJECT", "Reject and cancel", { class: "danger" }),
+        ),
+        uncertain
+          ? el("p", { class: "small muted", text: "A confirmation is reported as HUMAN_CONFIRMED, never as a machine pass." })
+          : null,
       ),
     ),
     panel(
@@ -1205,7 +1362,7 @@ const reviewScreen = async (id) => {
       el(
         "ul",
         { class: "small muted" },
-        el("li", { text: "Only the chunks that depend on this binding are invalidated; every other scene keeps its verified hash." }),
+        el("li", { text: "A take swap invalidates only the chunks that depend on this binding; every other scene keeps its verified hash." }),
         el("li", { text: "The worker re-renders that scene, re-transcribes its audio and compares it with the approved script again." }),
         el("li", { text: "The export is assembled and re-verified before any delivery is committed." }),
       ),
@@ -1238,7 +1395,7 @@ const deliveriesScreen = async () => {
                   "tr",
                   {},
                   el("td", {}, el("a", { href: `/app/deliveries/${delivery.id}` }, delivery.id)),
-                  el("td", { text: delivery.projectName }),
+                  el("td", {}, delivery.projectName, delivery.manifest.providerMode === "simulated" ? [" ", badge("SIMULATED", "warning")] : null),
                   el("td", { class: "small muted", text: fmtTime(delivery.verifiedAt) }),
                   el("td", { class: "small muted", text: fmtBytes(delivery.manifest.output.bytes) }),
                   el("td", {}, badge(delivery.manifest.backup.state, delivery.manifest.backup.state === "LOCAL_ONLY" ? "warning" : "success")),
@@ -1270,10 +1427,23 @@ const deliveryDetail = async (id) => {
       el("a", { class: "button", href: "/app/deliveries" }, "All deliveries"),
       el("a", { class: "button", href: `/app/productions/${data.jobId}` }, "Production"),
     ]),
+    report.providerMode === "simulated" ? simulatedBanner("This delivery was made in simulated provider mode") : null,
     el(
       "div",
       { class: "grid cols-2" },
-      el("div", { class: "panel" }, player, el("p", { class: "small muted", style: "margin-top:10px", text: "Captions are generated from the transcript of this exact file." })),
+      el(
+        "div",
+        { class: "panel" },
+        player,
+        el("p", {
+          class: "small muted",
+          style: "margin-top:10px",
+          text:
+            report.providerMode === "simulated"
+              ? "Captions come from the simulated transcript, with approximate timings."
+              : "Captions are generated from the transcript of this exact file.",
+        }),
+      ),
       panel(
         "Output",
         el(
@@ -1299,7 +1469,9 @@ const deliveryDetail = async (id) => {
           data.files.map((file) =>
             el(
               "a",
-              { class: "button", href: file.url, download: file.kind === "mp4" ? "" : null },
+              file.kind === "report.html"
+                ? { class: "button", href: file.url, target: "_blank" }
+                : { class: "button", href: file.url, download: "" },
               `Download ${file.kind}`,
               el("span", { class: "mono-line", text: short(file.sha256, 10) }),
             ),
@@ -1342,7 +1514,7 @@ const deliveryDetail = async (id) => {
         el(
           "table",
           {},
-          el("thead", {}, el("tr", {}, el("th", { text: "Scene" }), el("th", { text: "Take" }), el("th", { text: "WER" }), el("th", { text: "Status" }), el("th", { text: "Heard" }))),
+          el("thead", {}, el("tr", {}, el("th", { text: "Scene" }), el("th", { text: "Take" }), el("th", { text: "WER" }), el("th", { text: "Status" }), el("th", { text: report.providerMode === "simulated" ? "Simulated transcript" : "Heard" }))),
           el(
             "tbody",
             {},
@@ -1405,7 +1577,7 @@ const profileSettings = async () => {
   const body = el(
     "div",
     { class: "content" },
-    pageHead("Settings", "Preferences for future productions. Existing briefs keep their frozen settings."),
+    pageHead("Settings", "Preferences are frozen into each new brief. Only the glossary changes how a production is checked: the manifest defines resolution and frame rate, and retention is recorded but not yet automated."),
     settingsNav("/app/settings/profile"),
     panel(
       "Creator profile",
@@ -1430,7 +1602,7 @@ const profileSettings = async () => {
                   },
                 },
               });
-              message.append(el("div", { class: "alert success" }, el("strong", { text: "Preferences saved." }), el("p", { text: "New briefs will use these values." })));
+              message.append(el("div", { class: "alert success" }, el("strong", { text: "Preferences saved." }), el("p", { text: "New briefs will record these values." })));
             } catch (error) {
               formError(message, error);
             }
@@ -1438,7 +1610,7 @@ const profileSettings = async () => {
         },
         el("div", { class: "field" }, el("label", { text: "Output resolution" }), resolution),
         el("div", { class: "field" }, el("label", { text: "Frame rate" }), fps),
-        el("div", { class: "field" }, el("label", { text: "Glossary terms (critical words that must be heard)" }), glossary),
+        el("div", { class: "field" }, el("label", { text: "Glossary terms (must be heard wherever the approved script says them)" }), glossary),
         el("div", { class: "field" }, el("label", { text: "Artifact retention after delivery (days)" }), retention),
         message,
         el("button", { class: "primary", type: "submit" }, "Save preferences"),
@@ -1481,26 +1653,36 @@ const connectionSettings = async () => {
       "Run connection test",
     );
 
+  const summaryOf = (provider) => data.summary.find((entry) => entry.provider === provider);
+  const stateLines = (provider) => {
+    const entry = summaryOf(provider);
+    return [
+      el("p", {}, badge(entry.state, stateTone(entry.state)), " ", el("span", { class: "small muted", text: `transport: ${entry.transport}` })),
+      el("p", { class: "small muted", text: entry.evidence }),
+      entry.inference
+        ? el("p", {}, el("span", { class: "small", text: "Inference: " }), badge(entry.inference.state, stateTone(entry.inference.state)), " ", el("span", { class: "small muted", text: `${entry.inference.evidence}${entry.inference.at ? ` (${fmtTime(entry.inference.at)})` : ""}` }))
+        : null,
+    ];
+  };
+
   const body = el(
     "div",
     { class: "content" },
-    pageHead("Connections", "Actual transport, last check and failure reason. No provider secrets are entered in the browser."),
+    pageHead("Connections", "What was observed for each Sprites connector, and when. No provider secrets are entered in the browser."),
     settingsNav("/app/settings/connections"),
     el(
       "div",
       { class: "grid cols-2" },
       panel(
         "Ollama",
-        el("p", {}, badge(data.connectors.ollama.status.transport, data.connectors.ollama.status.transport === "gateway" ? "success" : "warning")),
-        el("p", { class: "small muted", text: data.connectors.ollama.status.detail }),
-        el("p", { class: "small muted", text: "Used for diagnosis and the approved-action decision. It never selects a script, asset or shell command." }),
+        stateLines("ollama"),
+        el("p", { class: "small muted", text: "Used for the approved-action decision. It never selects a script, asset or shell command. The test lists models and runs no inference." }),
         testButton("ollama"),
       ),
       panel(
         "AssemblyAI",
-        el("p", {}, badge(data.connectors.assemblyai.status.transport, data.connectors.assemblyai.status.transport === "none" ? "error" : data.connectors.assemblyai.status.transport === "gateway" ? "success" : "warning")),
-        el("p", { class: "small muted", text: data.connectors.assemblyai.status.detail }),
-        el("p", { class: "small muted", text: "Used for narration transcription. Rendered audio is uploaded per scene; the approved script is never sent." }),
+        stateLines("assemblyai"),
+        el("p", { class: "small muted", text: "Used for narration transcription in live mode. The approved script is never sent. The test checks authorization and transcribes nothing." }),
         testButton("assemblyai"),
       ),
     ),
@@ -1525,7 +1707,7 @@ const budgetSettings = async () => {
     el(
       "div",
       { class: "content" },
-      pageHead("Budgets", "Hard limits are enforced by the worker. Saved changes apply to future productions only."),
+      pageHead("Budgets", "Hard limits are enforced by the worker. They are set in the service configuration."),
       settingsNav("/app/settings/budgets"),
       panel(
         "Effective limits",
@@ -1571,14 +1753,14 @@ const dataSettings = async () => {
         el(
           "ul",
           { class: "small muted" },
-          el("li", { text: "Attempts: 7 days. Logs: 30 days. Demo outputs: 24 hours." }),
-          el("li", { text: "Owner artifacts: 30 days after delivery by default, configurable in the profile." }),
-          el("li", { text: "Backups: local to this Sprite until an off-Sprite target is configured." }),
+          el("li", { text: "Nightcut does not expire files on a schedule yet. Projects, productions and deliveries stay until you delete them." }),
+          el("li", { text: "The disk limit on the Budgets screen stops new work before the volume fills." }),
+          el("li", { text: "Backups are local to this Sprite until an off-Sprite target is configured." }),
         ),
       ),
       panel(
         "Deletion",
-        el("p", { class: "small muted", text: "Deleting a production cancels it first, then removes its attempts and artifact references. Provider transcripts are deleted after each check, and the deletion result is recorded." }),
+        el("p", { class: "small muted", text: "Delete a finished production from its page. This removes its records, working files, delivery and every stored file no other production uses. Usage totals are kept. Provider transcripts are deleted after each check; any the provider has not confirmed are retried and reported. Backup snapshots taken for other productions may still hold this production's metadata." }),
       ),
     ),
   );
@@ -1595,12 +1777,13 @@ const docs = async () => {
       "section",
       { class: "section" },
       el("h2", { id: "owner", text: "Owner setup" }),
-      el("p", { class: "muted", text: "The application runs on a Fly.io Sprite. One process serves the API, the event stream and this UI on loopback; the Sprite URL fronts it." }),
+      el("p", { class: "muted", text: "The application runs on a Fly.io Sprite. A web process serves the API, the event stream and this UI on loopback, the Sprite URL fronts it, and a separate worker process runs productions." }),
       el(
         "pre",
         { class: "log" },
-        el("div", { text: "make bootstrap    # install locked dependencies and check ffmpeg, node and the browser" }),
-        el("div", { text: "make provision    # create/select the Sprite, install services, set the owner password" }),
+        el("div", { text: "make install      # install locked dependencies, including the renderer" }),
+        el("div", { text: "make start        # serve the API and UI (set the owner login and password in .env first)" }),
+        el("div", { text: "make worker       # run the durable job worker" }),
         el("div", { text: "make smoke        # register the sample project and run one real production" }),
       ),
       el("p", { class: "small muted", text: "Owner credentials are created once with a password of at least 12 characters. There is no public registration." }),
@@ -1633,7 +1816,7 @@ const docs = async () => {
       el("h2", { text: "Manifest v1" }),
       el("p", { class: "muted", text: "A project manifest declares the composition, the assets with their SHA-256 hashes, and the scenes. Frames are zero-based; start is inclusive and end is exclusive. Every frame must be covered exactly once." }),
       el("pre", { class: "log" }, el("div", { text: '{ "schemaVersion": 1, "compositionId": "Nightcut", "fps": 30, "scenes": [ ... ] }' })),
-      el("p", { class: "small muted", text: "The schema is published in packages/contracts/project-manifest.v1.schema.json. Import rejects unknown properties, traversal paths, duplicate ids, missing assets and unapproved takes." }),
+      el("p", { class: "small muted", text: "The schema is published in packages/contracts/project-manifest.v1.schema.json. Import rejects unknown properties, traversal paths, duplicate ids, missing assets, unapproved takes and anything outside the reviewed renderer source." }),
     ),
   );
   return publicLayout(content);
@@ -1646,7 +1829,7 @@ const demoPage = async () => {
     el(
       "section",
       { class: "section", style: "border-top:none;padding-top:24px" },
-      el("h1", { text: "Live sample" }),
+      el("h1", { text: "Sample scenarios" }),
       el("p", { class: "lead", text: "Nightcut is deployed in owner mode on one Sprite. The public demo workload is a separate deployment with its own quota and its own fixtures; that second Sprite is not provisioned on this account." }),
       el("div", { class: "alert info" }, el("strong", { text: "Scope notice" }), el("p", { text: "Nothing on this page starts a job or shows a simulated run. Public visitors cannot submit code, media or prompts." })),
       el(
@@ -1681,7 +1864,7 @@ const statusPage = async () => {
           {},
           panel(
             "Now",
-            el("p", {}, badge(data.service, "success"), el("span", { class: "small muted", text: ` checked ${fmtTime(data.checkedAt)}` })),
+            el("p", {}, badge(data.service, data.service === "operational" ? "success" : "warning"), el("span", { class: "small muted", text: ` checked ${fmtTime(data.checkedAt)}` })),
             el("p", { class: "small muted", text: data.worker ? `Worker heartbeat ${fmtRelative(data.worker.at)}${data.worker.stale ? ", stale" : ""}.` : "No worker heartbeat recorded." }),
           ),
           panel(
@@ -1692,12 +1875,19 @@ const statusPage = async () => {
               el(
                 "table",
                 {},
-                el("thead", {}, el("tr", {}, el("th", { text: "Provider" }), el("th", { text: "Transport" }), el("th", { text: "Configured" }))),
+                el("thead", {}, el("tr", {}, el("th", { text: "Provider" }), el("th", { text: "Transport" }), el("th", { text: "Connector" }), el("th", { text: "Evidence" }))),
                 el(
                   "tbody",
                   {},
                   data.connectors.map((connector) =>
-                    el("tr", {}, el("td", { text: connector.provider }), el("td", { class: "small muted", text: connector.transport }), el("td", {}, badge(connector.configured ? "configured" : "not configured", connector.configured ? "success" : "neutral"))),
+                    el(
+                      "tr",
+                      {},
+                      el("td", { text: connector.provider }),
+                      el("td", { class: "small muted", text: connector.transport }),
+                      el("td", {}, badge(connector.state, stateTone(connector.state))),
+                      el("td", { class: "small muted", text: `${connector.evidence}${connector.inference ? ` Inference ${connector.inference.state}: ${connector.inference.evidence}` : ""}` }),
+                    ),
                   ),
                 ),
               ),
@@ -1718,8 +1908,8 @@ const privacyPage = async () => {
       "section",
       { class: "section" },
       panel("What is stored", el("ul", { class: "muted" }, el("li", { text: "Project manifests, approved briefs, scene plans and the SHA-256 of every committed artifact." }), el("li", { text: "Durable events, checks, findings, decisions and usage records." }), el("li", { text: "Session tokens hashed at rest. No provider credentials in the database or the browser." }))),
-      panel("What leaves this Sprite", el("ul", { class: "muted" }, el("li", { text: "Rendered audio for each scene is uploaded to AssemblyAI for transcription. The approved script is not sent." }), el("li", { text: "Redacted evidence (codes, bounded log lines, scene ids and the approved take list) is sent to the Ollama connector for a repair decision." }), el("li", { text: "Transcripts are deleted from the provider after the check; the result is stored locally." }))),
-      panel("Deletion", el("p", { class: "muted", text: "Deleting a production cancels it, removes local references and requests provider transcript deletion. Provider retention outside Nightcut's control is reported, never assumed." })),
+      panel("What leaves this Sprite", el("ul", { class: "muted" }, el("li", { text: "Rendered audio for each scene and for the final export is uploaded to AssemblyAI for transcription. The approved script is not sent to AssemblyAI." }), el("li", { text: "For a repair decision, the Ollama connector receives codes, bounded redacted log lines, scene ids, the approved take list, and the expected and heard narration of the failing scene." }), el("li", { text: "Nightcut asks the provider to delete each transcript once its words are stored here, and records whether that was confirmed. Retention of uploaded audio is governed by the provider." }), el("li", { text: "In simulated provider mode nothing is sent to either provider." }))),
+      panel("Deletion", el("p", { class: "muted", text: "Deleting a finished production removes its local records and files and requests deletion of any provider transcript not yet confirmed. Provider retention outside Nightcut's control is reported, never assumed." })),
       panel("Contact", el("p", { class: "muted", text: "This is a single-owner deployment operated by the project author for the Hacksgiving 2026 submission." })),
     ),
   );
@@ -1774,39 +1964,58 @@ const routes = [
 
 const render = async () => {
   const path = location.pathname.replace(/\/+$/, "") || "/";
-  state.route = { path, params: null };
+  const sequence = (state.renderSequence += 1);
+  // A slower, older render must never draw over a newer one.
+  const draw = (view) => {
+    if (sequence !== state.renderSequence) return false;
+    root.replaceChildren(view);
+    return true;
+  };
+  const showSignIn = async () => {
+    closeStream();
+    sessionCache.value = null;
+    history.replaceState({}, "", "/sign-in");
+    await loadSession(true).catch(() => null);
+    draw(await signIn());
+  };
 
   const match = routes.find((route) => route.pattern.test(path));
+  // Leaving a production page ends its stream and any pending refresh.
+  const viewed = /^\/app\/productions\/([A-Za-z0-9_-]+)$/.exec(path)?.[1];
+  if (state.stream && state.stream.jobId !== viewed) closeStream();
   try {
     if (!match) {
-      root.replaceChildren(await notFound());
+      draw(await notFound());
       return;
     }
     const params = path.match(match.pattern).slice(1);
+    await loadSession().catch(() => null);
     if (match.owner) {
       const session = await loadSession();
       if (!session.authenticated) {
-        history.replaceState({}, "", "/sign-in");
-        root.replaceChildren(await signIn());
+        await showSignIn();
         return;
       }
     }
-    if (state.stream && !path.startsWith("/app/productions/")) {
-      state.stream.close();
-      state.stream = null;
-    }
     const view = await match.render(...params);
-    root.replaceChildren(view);
-    const main = document.getElementById("main");
-    if (main && !path.startsWith("/app/productions/")) main.focus?.();
-    window.scrollTo({ top: 0, behavior: "instant" in window ? "auto" : "auto" });
-  } catch (error) {
-    if (error instanceof ApiError && error.status === 401) {
-      history.replaceState({}, "", "/sign-in");
-      root.replaceChildren(await signIn());
+    const scroll = window.scrollY;
+    if (!draw(view)) return;
+    const arrived = state.drawnPath !== path + location.hash;
+    state.drawnPath = path + location.hash;
+    if (!arrived) {
+      // A live refresh keeps the reader where they were.
+      window.scrollTo(0, scroll);
       return;
     }
-    root.replaceChildren(errorPage(error));
+    const target = location.hash ? document.getElementById(location.hash.slice(1)) : null;
+    if (target) target.scrollIntoView();
+    else window.scrollTo(0, 0);
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 401) {
+      await showSignIn();
+      return;
+    }
+    draw(errorPage(error));
     console.error(error);
   }
 };

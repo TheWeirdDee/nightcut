@@ -1,95 +1,144 @@
 # Nightcut — acceptance ledger
 
-Written 2026-11-29. Every "verified" row lists an observation that was actually produced by
-running the deployed Sprite or the local test suite. Rows without that evidence are marked
-partial or blocked, whatever the state of the code.
+Updated 2026-11-29. A row says only what was observed, and where.
 
-Legend: **COMPLETE** = implemented and acceptance-tested · **PARTIAL** = implemented, acceptance
-not fully met · **BLOCKED_EXTERNAL** = needs an account, credit or permission · **NOT_STARTED**.
+**Evidence sources**
 
-## Environment facts
+- **Local** — the current code on a Windows workstation (Node 24.13.1, FFmpeg, SQLite). The
+  automated tests use real HTTP, SQLite and FFmpeg with a stand-in renderer and scripted providers.
+  Separate manual runs used the real Remotion renderer and headless Chrome. **No local run called
+  AssemblyAI or Ollama.**
+- **Sprite (earlier code)** — observed on `https://nightcut-b65hf.sprites.app` *before* the
+  2026-11-29 review. That code is no longer current, so these observations need repeating after a
+  redeploy.
+
+Legend: **COMPLETE** = implemented and acceptance met on current code · **PARTIAL** = implemented,
+acceptance not fully met (usually: not yet repeated on the Sprite) · **NOT_MET** · **NOT_BUILT** ·
+**BLOCKED_EXTERNAL** = needs an account, credit or permission.
+
+## Redeploy checklist
+
+1. Deploy as described in the README, including `package-lock.json`; remove the old
+   `renderer/node_modules` first.
+2. Restart both services. Expect `hold_status: active` in the worker log while a job runs.
+3. `scripts/smoke.mjs --fix` → `DELIVERED`. The narration rule is now an exact normalized match, so
+   this is the first check of real transcripts against it.
+4. `scripts/acceptance-controls.mjs --mode controls`, `--mode budget`, `--mode profile`.
+5. Open a delivery and download every file in the browser.
+
+## Environment facts (Sprite, earlier code)
 
 | Fact | Value |
 |---|---|
-| Sprite | org `divine-159`, name `nightcut`, `https://nightcut-b65hf.sprites.app` |
-| URL auth | `sprite` (org members / token), not public |
+| Sprite | name `nightcut` |
+| URL auth | `sprite` (org members / token), **not public**; judges cannot open it |
 | Node | v24.22.1 at `/.sprite/bin/node` |
-| ffmpeg / ffprobe | `/usr/bin`, present |
 | Services | `nightcut-web` (http-port 8080), `nightcut-worker` |
 | App root | `/home/sprite/nightcut` |
-| Owner auth | scrypt hash in `owner_credentials`, session cookie, CSRF on mutations |
 
-## Hard requirements
+## Competition requirements
 
 | ID | Requirement | Status | Evidence | Remaining |
 |---|---|---|---|---|
-| H03 | Personal agent on Fly.io Sprites | COMPLETE | Web + worker services run on the Sprite; real renders, transcripts and delivery on it | — |
-| H04 | Use at least one Sprites connector | PARTIAL | Ollama connector authorised and called for real (`/api/chat` → HTTP 402); AssemblyAI only reachable through the direct transport because the connector is absent from the dashboard | Add AssemblyAI connector (owner action) |
-| H07/H08/H11 | Social post, video, submission form | BLOCKED_EXTERNAL | None published | Owner must post, record, submit |
+| H03 | Personal agent on Fly.io Sprites | PARTIAL | Sprite (earlier code): web and worker services, renders, transcripts, delivery | Redeploy and repeat |
+| H04 | At least one Sprites connector (our specification asks for both, with no direct provider bypass) | NOT_MET | No successful connector call is recorded: Ollama returned HTTP 402, and AssemblyAI ran over the **direct** transport with an owner key | Fund Ollama; authorize the AssemblyAI connector; remove the key from `.env` |
+| H07/H08/H11 | Public repository, tagged social post, demo, form | BLOCKED_EXTERNAL | No git remote configured; nothing published | Owner |
 
 ## Product requirements
 
-| ID | Requirement | Status | Evidence | Remaining |
+| ID | Requirement | Status | Evidence (local unless stated) | Remaining |
 |---|---|---|---|---|
-| R01-F | Owner access and isolated demo | PARTIAL | Unauthenticated `/app` → `/sign-in`; owner login → real workspace; logout, session expiry and CSRF are covered by `apps/server/test/http.test.ts` (28/28 pass). No separate demo environment exists | Demo Sprite + session isolation |
-| R02-F | Persistent creator profile | PARTIAL | `profile`/`settings` routes and table exist and persist; a restart-inheritance test was not run | Acceptance test T02 |
-| R03-F | Trusted project import | PARTIAL | `POST /projects/sample` registers the bundled reviewed project; manifest v1 validated, unknown bindings/undeclared takes rejected (adapter tests). No browser asset-upload flow | Upload ingest + T03 |
-| R04-F | Immutable production brief | COMPLETE | Brief frozen with hash; duplicate start replayed by idempotency key; mismatch rejected (`http.test.ts`, smoke run) | — |
-| R05-F | Real render on Sprite | COMPLETE | 3 scenes × 150 frames rendered by the runner in ~13.5 s each; `ffprobe` frame counts exact. Only 1280×720@30 exercised | Other profiles (T05) |
-| R06-F | Durable unattended execution | COMPLETE | Worker service runs detached; `SIGKILL` mid-render, restart reclaimed the lease, only the missing chunk re-rendered | — |
-| R07-F | Failure recovery | COMPLETE | Attempt 1 `INTERRUPTED`, attempt 2 `SUCCEEDED`; committed chunk kept its hash and `attempt_count`; `worker.recovered` event recorded | — |
-| R08-F | Model-directed source repair | BLOCKED_EXTERNAL | Real Ollama call returns HTTP 402 (`ADD_CREDITS`); the 402 is surfaced as `MODEL_UNAVAILABLE` → `NEEDS_INPUT` with an actionable message, never as a decision. Validator and decision fixtures pass (`repair.test.ts`) | Ollama credits |
-| R09-F | Checkpoint and independent recovery | PARTIAL | `sprite-env checkpoints` available; delivery backup is `LOCAL_ONLY`; no second Sprite and no object storage | S3/Tigris credentials, second Sprite (T12) |
-| R10-F | Media QC | COMPLETE | Per-chunk `ffprobe` + full decode + frame count; final `FINAL_FRAME_COUNT/FORMAT/DECODE/DURATION` all PASS, `SILENCE`/`LOUDNESS` WARN, `BLACK_FRAMES`/`FREEZE` PASS, thresholds in the report | Reference-comparison optional path |
-| R11-F | Narration QC | COMPLETE | Real AssemblyAI transcripts (direct transport) persisted with transcript IDs; `take_b_repair` produced WER 1.0 and blocked delivery until the approved take was applied | — |
-| R12-F | Delivery | COMPLETE | `dlv_mx1i7ava58jp2n`: 450 frames, 470,854 bytes, sha256 `76e41467…d51f6`, MP4 + SRT (3 cues) + VTT + JSON report; file pulled to the workstation and hashed identically; artifacts range-served | — |
-| R13-F | Production controls | PARTIAL | Pause/resume/cancel/retry/review/download routes and UI exist; approve-take path exercised live; pause-during-render not yet acceptance-tested | T16 |
-| R14-F | Resource and privacy controls | PARTIAL | Budget and usage ledger tables + `/budgets` route; provider calls recorded; no live cap-exceeded test | T17 |
-| R15-F | Real-time progress | COMPLETE | Persisted SSE with cursor replay; smoke watched `QUEUED → VERIFYING → NEEDS_INPUT → DELIVERED` from actual events | — |
-| R16-F | Complete UX | PARTIAL | Landing, sign-in, overview, project, productions, deliveries, settings, docs, status, privacy render from real data; empty and worker-down states truthful; a button-driven project registration was exercised in the browser. Mobile, keyboard-only and contrast checks not run | T21 |
-| R17-F | Operational health | PARTIAL | `/health/live`, `/health/ready` (worker heartbeat), status page with honest "not configured"/"no test yet"; diagnostic export route exists | Cold-wake and runbook tests (T22) |
-| R18-F | Safety boundary | COMPLETE | No shell from the model: decisions are validated against an allowlist and can only swap a declared, approved take; the adapter rejects undeclared/unapproved/absent assets before a browser starts | Hostile-upload test blocked by no upload feature |
-| R19-F | Judge evidence | PARTIAL | Real artefacts and event traces exist; the ≤120 s demo video is not recorded | Recording (owner) |
-| R20-F | Repository and shipping | PARTIAL | README, Makefile, CI workflow, MIT licence and clean ignores written; repo initialised with this commit | Public remote, clean-clone check |
+| R01-F | Owner access and isolated demo | PARTIAL | `http.test.ts`: anonymous refusal, wrong password, CSRF, origin, logout, expiry, throttling | No demo environment or `/demo/*` API |
+| R02-F | Persistent creator profile | PARTIAL | Type-checked, frozen into the brief; glossary terms are enforced. Resolution, fps, captions, loudness and retention are recorded only. Sprite (earlier code): brief survived a worker restart | Apply the other preferences |
+| R03-F | Trusted project import | PARTIAL | Only the reviewed source is accepted; asset IDs and hashes must match the renderer build | No upload, import screen or preview |
+| R04-F | Immutable production brief | COMPLETE | Hash frozen; duplicate start replayed, mismatch rejected; swap permission, attempt and repair limits, glossary and models are read from the brief | — |
+| R05-F | Real render | PARTIAL | Real Remotion run: 450 exact frames, delivered; also from an empty browser cache. 1280×720@30 only | Sprite repeat; other profiles |
+| R06-F | Durable unattended execution | PARTIAL | Real worker killed mid-render and restarted: committed chunk kept, one attempt `INTERRUPTED`, `worker.recovered`. Sprite task hold implemented and tested against a stand-in | Verify the task hold on the Sprite |
+| R07-F | Failure recovery | PARTIAL | Bounded retries per generation; corrupt chunk rebuilt without a model; provider outage never treated as a wrong take | Live Chromium kill |
+| R08-F | Model-directed repair | BLOCKED_EXTERNAL | Scripted model: validated swap, brief permission and call limits honoured. Sprite (earlier code): real call returned 402 | Ollama credits |
+| R09-F | Checkpoint and independent recovery | NOT_BUILT | Local database snapshot and manifest only; no blobs copied, no restore command | Object storage, restore, second Sprite |
+| R10-F | Media QC | PARTIAL | Real export: frame count, format, decode, duration PASS; silence and loudness WARN; true peak −3.3 dBFS | Silence inside speech is advisory, the spec wants blocking; no reference comparison |
+| R11-F | Narration QC | PARTIAL | Exact normalized match required; doubtful words are `UNCERTAIN`; transcripts deleted at the provider after storing | Real-provider run with this rule |
+| R12-F | Delivery | PARTIAL | MP4, SRT, VTT, JSON, HTML and checksums download with matching hashes; byte ranges tested. **The earlier code returned 404 for delivery downloads** | Sprite repeat; ZIP bundle; off-site backup |
+| R13-F | Production controls | PARTIAL | Pause, resume, cancel (kills the render), retry, approve, confirm uncertain, reject, delete; illegal transitions refused. `acceptance-controls.mjs --mode controls` passed locally | Revise-in-place; Sprite repeat |
+| R14-F | Resource and privacy controls | PARTIAL | Render-minute, attempt, repair, model-call and disk limits enforced; `--mode budget` passed locally; deletion removes rows and files | Scheduled retention; cost estimates |
+| R15-F | Real-time progress | COMPLETE | Persisted SSE with cursor replay; browser run updated live without reload loops; heartbeat stayed fresh through a long job | ETA is not estimated |
+| R16-F | Complete UX | PARTIAL | Browser run: sign-in, review, live update, downloads, delete; 16 routes at 360 px and 1440 px without sideways scroll or script errors | New-brief screen, search and filters, keyboard and contrast audit |
+| R17-F | Operational health | PARTIAL | Liveness; readiness requires a fresh heartbeat; status shows degraded without a worker | Metrics, runbooks, cold wake |
+| R18-F | Safety boundary | PARTIAL | Allowlisted model actions; adapter rejects unapproved takes; diagnostics redacted | Dependency and secret scanning in CI; model replies may be fenced (spec wants bare JSON) |
+| R19-F | Judge evidence | BLOCKED_EXTERNAL | No video; no public demo | Owner |
+| R20-F | Repository and shipping | PARTIAL | Clean copy: `npm ci` and type checks pass; lockfile includes Linux binaries; `npm audit --omit=dev` found 0 | Commit, push, confirm CI |
 
 ## Acceptance tests
 
-| ID | Test | Status | Evidence |
+| ID | Test | Status | Evidence (local unless stated) |
 |---|---|---|---|
-| T01 | Auth | COMPLETE | `http.test.ts`; live `/app` → `/sign-in`; real login |
-| T02 | Profile persistence | NOT_STARTED | — |
-| T03 | Import validation | PARTIAL | Manifest validation + adapter rejection tests; no upload path |
-| T04 | Idempotent start | COMPLETE | `http.test.ts` replay/conflict cases |
+| T01 | Auth | COMPLETE | `http.test.ts`; browser sign-in |
+| T02 | Profile persistence | PARTIAL | `http.test.ts`; Sprite (earlier code) restart run |
+| T03 | Import validation | PARTIAL | `manifest.test.ts`, `http.test.ts`; no upload path |
+| T04 | Idempotent start | PARTIAL | Replay and conflict tested; not under concurrency |
 | T05 | Render | PARTIAL | 720p30 only |
-| T06 | Unattended while disconnected | COMPLETE | Job progressed with no browser attached; heartbeat file and `worker:true` on `/health/ready` |
-| T07 | Worker kill | COMPLETE | `SIGKILL` at ≥1 committed chunk: opening kept `8b2f6dfd…` and attempt 1; repair attempt 1 `INTERRUPTED`, attempt 2 `SUCCEEDED`; `worker.recovered {interruptedAttempts:1}` |
-| T08 | Lease race | PARTIAL | Fencing by `lease_epoch` implemented and unit-covered; two live workers not exercised |
-| T09 | Renderer failure | PARTIAL | Classification sets and bounded retries unit-tested; live Chromium kill not run |
-| T10 | Wrong take | COMPLETE | Real transcript mismatch → owner applied the approved take → only that scene re-rendered → final audio PASS |
-| T11 | Uncertain / no take | PARTIAL | `UNCERTAIN` path and refusal covered by fixtures; not exercised with real speech |
-| T12 | Backup / restore | BLOCKED_EXTERNAL | No storage credentials, no second Sprite |
-| T13 | Technical QC | COMPLETE | Final export: exact frames, decode, PTS/duration; silence/loudness advisory with timestamps |
-| T14 | Connector behaviour | COMPLETE | Upload/create/poll/SRT/delete against the real AssemblyAI API (transcript `d973b597…` created then deleted); 402 and rate-limit handling |
-| T15 | Assembly/delivery | COMPLETE | One concat-filter assembly, 450 frames exactly, valid SRT/VTT, full decode, hashes match after download |
-| T16 | Controls | PARTIAL | Review/approve/download live; pause/cancel live run outstanding |
-| T17 | Budgets | NOT_STARTED | Ledger tables only |
-| T18 | Event stream | COMPLETE | Cursor replay exercised by the smoke driver across state changes |
-| T19 | Upload/SSRF/model injection | PARTIAL | No upload feature; model output validated and allowlisted |
-| T20 | Demo isolation | BLOCKED_EXTERNAL | No demo environment |
-| T21 | UX audit | PARTIAL | Desktop browser walk-through of landing, sign-in, overview, project, status; no Playwright/axe |
-| T22 | Operations | PARTIAL | Service create/start/restart exercised; cold wake and rollback not |
-| T23 | Secrets/dependencies | PARTIAL | `.env` gitignored and `chmod 600`; no secret in the UI/bundle; no automated scanner |
-| T24 | Evidence | PARTIAL | Real artefact + trace; video missing |
-| T25 | Repository | PARTIAL | Clean tree and docs; clean-clone and remote pending |
+| T06 | Unattended while disconnected | PARTIAL | Sprite (earlier code); task hold unverified |
+| T07 | Worker kill | PARTIAL | Real local kill and restart |
+| T08 | Lease race | PARTIAL | `pipeline.test.ts`: a worker that lost its lease commits nothing |
+| T09 | Renderer failure | PARTIAL | Classification and retry paths; no live Chromium kill |
+| T10 | Wrong take | PARTIAL | Scripted providers end to end; Sprite (earlier code) with real transcripts and owner approval |
+| T11 | Uncertain / no take | PARTIAL | Scripted: uncertain, confirmed by owner, exhausted takes |
+| T12 | Backup / restore | NOT_BUILT | — |
+| T13 | Technical QC | PARTIAL | Real exports pass; corrupted-media matrix not run |
+| T14 | Connector behaviour | PARTIAL | Polling retry tested; Sprite (earlier code) real AssemblyAI calls. Unknown-outcome POSTs are not reconciled |
+| T15 | Assembly and delivery | PARTIAL | Downloads and hashes verified; seams not auditioned |
+| T16 | Controls | PARTIAL | Tests and local script run |
+| T17 | Budgets | PARTIAL | Disk, model and render limits tested; no demo quota |
+| T18 | Event stream | PARTIAL | Cursor replay tested; worker-crash convergence seen manually |
+| T19 | Upload / SSRF / model injection | PARTIAL | No upload feature; model output validated |
+| T20 | Demo isolation | NOT_BUILT | — |
+| T21 | UX audit | PARTIAL | Scripted browser pass run during review; no axe, not in the repository |
+| T22 | Operations | PARTIAL | Sprite (earlier code) service create and restart |
+| T23 | Secrets and dependencies | PARTIAL | `.env` ignored; one dependency audit; no scanner |
+| T24 | Evidence | BLOCKED_EXTERNAL | Video missing |
+| T25 | Repository | PARTIAL | Clean-copy install; remote pending |
 
-## Bugs found by running, and fixed
+## Defects found and fixed
 
-1. Chunk deadline multiplied twice (`Math.max(120000, seconds) * 60000`) → 7.2e9 ms watchdog.
-2. `handleRenderFailure` "stop" result not propagated to the runner loop.
-3. Node type-stripping rejects parameter properties (`BlobStore`, `TranscriptTooLargeError`).
-4. Alignment compared un-normalised heard tokens, so "Night Cut" could never match "Nightcut".
-5. Report hash computed over compact JSON but stored indented, so it never re-verified.
-6. Assembly used the concat demuxer, which padded video to the AAC-padded container duration and produced **452** frames for a declared 450. Replaced with the concat filter + `-frames:v`, verified at exactly 450.
-7. Stale leases only reconciled at worker start, so a reclaimed job could leave an attempt `RUNNING` forever. Now reconciled at claim, with a `worker.recovered` event.
-8. Status page called a configured client "reachable" with no test run; and `app.js` was cached for 300 s, hiding deploys. Both corrected.
-9. Scene counts in the UI stayed stale after verification; counts are now persisted as each scene is verified.
+Found by running on the Sprite:
+
+1. Chunk deadline multiplied twice, giving a 7.2e9 ms watchdog.
+2. A renderer "stop" result was not propagated to the runner loop.
+3. Node type stripping rejects parameter properties.
+4. Alignment compared un-normalized heard tokens, so "Night Cut" never matched "Nightcut".
+5. The report hash was computed over different bytes from those stored.
+6. The concat demuxer produced 452 frames for a declared 450.
+7. Stale attempts were reconciled only at worker start.
+8. Status claimed "reachable" without a test; `app.js` was cached for 300 s.
+9. Scene counts stayed stale after verification.
+10. Profile and render budget were display-only.
+11. Later chunks of long scenes had no audio stream.
+12. Pause and cancel could be skipped between phases.
+13. The owner password hash was out of step with a rotated `.env` password.
+
+Found by the 2026-11-29 review (earlier entries in this file also cited an `http.test.ts` and
+adapter tests that did not exist; they exist now):
+
+14. Delivery MP4, captions and reports were never registered, so every artifact download was 404.
+15. The production page reloaded itself continuously by replaying its own event history.
+16. Caption, report and export links were captured by the single-page router.
+17. One confident wrong word, including an added "not", passed narration verification.
+18. Finished renders were committed without checking the lease.
+19. The brief's take-swap permission was ignored; model-call, repair and disk limits were not enforced.
+20. A transcription outage was treated as a wrong take and could trigger a swap.
+21. Provider transcripts were never deleted, although the UI said they were.
+22. Review decisions worked on any state; "confirm" and "reject" only re-queued the job.
+23. "Delete" turned a delivered production into a cancelled one.
+24. The worker heartbeat went stale during any long job, and readiness ignored staleness.
+25. No Sprite task hold, so a Sprite could suspend mid-render.
+26. A cold first render was killed while headless Chrome downloaded.
+27. Renderer dependencies were absent from the lockfile and the documented install.
+28. Renderer bundles were left in the temporary directory after every chunk.
+29. The chunk cache ignored renderer source and media changes.
+30. Exports over about 3.9 minutes exceeded the speech upload cap.
+31. Neighbouring scenes' words leaked into each other's final narration check.
+32. The chosen corrupt-chunk rebuild was never executed, and a replaced take inherited spent retries.
+33. The login name, the running job ID and internal error text were exposed; one shared login
+    throttle behind the proxy could lock the owner out.
+34. Phone-width public pages scrolled sideways; light-theme preview text was unreadable.

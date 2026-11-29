@@ -81,8 +81,9 @@ export type ValidationResult =
   | { ok: false; errors: string[] };
 
 /**
- * Strict validation: exact key set, no duplicate keys (JSON.parse already
- * rejects them), bounded size, every identifier checked against the job.
+ * Strict validation: exact key set, bounded size, every identifier checked
+ * against the job. A repeated JSON key keeps its last value (JSON.parse), and
+ * that value is what gets validated.
  */
 export const validateDecision = (raw: unknown, context: DecisionContext): ValidationResult => {
   const errors: string[] = [];
@@ -154,6 +155,9 @@ export const validateDecision = (raw: unknown, context: DecisionContext): Valida
     if (!isRecord(args)) fail("args must be an object.");
     else {
       const concurrency = args.concurrency;
+      if (typeof args.chunkId !== "string" || !context.chunkIds.includes(args.chunkId)) {
+        fail("args.chunkId must be a chunk of this job.");
+      }
       if (typeof concurrency !== "number" || !Number.isInteger(concurrency)) fail("args.concurrency must be an integer.");
       else if (concurrency < 1) fail("args.concurrency must be at least 1.");
       else if (concurrency >= context.currentConcurrency) fail("args.concurrency must be lower than the current value.");
@@ -283,7 +287,7 @@ export const proposeRepair = async (
       const status = (error as { status?: number | null }).status ?? null;
       return {
         ok: false,
-        reason: status === 402 || status === 401 || status === 403 ? "MODEL_UNAVAILABLE" : "MODEL_UNAVAILABLE",
+        reason: "MODEL_UNAVAILABLE",
         detail: describeGatewayError(error),
         rawOutput: null,
         validationErrors: [],

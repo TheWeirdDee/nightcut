@@ -61,6 +61,12 @@ const main = async () => {
   const session = await call("/api/v1/auth/login", { method: "POST", body: { login, password } });
   csrf = session.csrfToken;
   log(`signed in as ${session.login ?? login}`);
+  const { providerMode } = await call("/api/v1/status");
+  log(
+    providerMode === "simulated"
+      ? "PROVIDER MODE: SIMULATED. No speech recognition or model runs; narration results do not verify audio."
+      : "provider mode: live",
+  );
 
   let started;
   if (existingJob) {
@@ -180,7 +186,7 @@ const main = async () => {
     if (!delivery) throw new Error("Job is DELIVERED but no delivery row exists.");
     log(`delivery ${delivery.id} · ${delivery.manifest.output.bytes} bytes · sha256 ${delivery.manifest.output.sha256}`);
     log(`captions ${delivery.manifest.captions.cues} cues · backup ${delivery.manifest.backup.state}`);
-    console.log(JSON.stringify({ result: "DELIVERED", jobId: started.jobId, deliveryId: delivery.id, sha256: delivery.manifest.output.sha256, bytes: delivery.manifest.output.bytes }));
+    console.log(JSON.stringify({ result: "DELIVERED", providerMode: job.providerMode, jobId: started.jobId, deliveryId: delivery.id, sha256: delivery.manifest.output.sha256, bytes: delivery.manifest.output.bytes }));
     return 0;
   }
   if (job && job.state === "NEEDS_INPUT") {

@@ -27,6 +27,10 @@ export type NightcutConfig = {
   assemblyAiKey: string | null;
   ffmpeg: string;
   ffprobe: string;
+  /** `simulated` makes new briefs use the labelled speech fixture and call no provider. */
+  providerMode: "live" | "simulated";
+  /** `NIGHTCUT_WORKER_ENABLED=0` keeps the worker process idle. */
+  workerEnabled: boolean;
   limits: {
     maxJobMinutes: number;
     maxAttemptsPerChunk: number;
@@ -47,7 +51,14 @@ const num = (value: string | undefined, fallback: number): number => {
   return parsed;
 };
 
-const bool = (value: string | undefined): boolean => value === "1" || value === "true";
+/** A typo must not silently turn a simulation into live calls, or the reverse. */
+const providerMode = (value: string | undefined): "live" | "simulated" => {
+  const mode = (value ?? "").trim().toLowerCase() || "live";
+  if (mode !== "live" && mode !== "simulated") {
+    throw new Error(`NIGHTCUT_PROVIDER_MODE must be "live" or "simulated", received "${value}".`);
+  }
+  return mode;
+};
 
 /**
  * The session secret is generated once into the data dir when not supplied, so
@@ -67,6 +78,15 @@ const loadSessionSecret = (dataDir: string, fromEnv: string | undefined): string
   return generated;
 };
 
+/**
+ * Reads `.env` for the long-running processes, so a service definition does not
+ * have to pass `--env-file`. Variables already set in the environment win.
+ */
+export const loadEnvFile = (): void => {
+  const file = join(resolve(process.env.NIGHTCUT_APP_ROOT ?? process.cwd()), ".env");
+  if (existsSync(file)) process.loadEnvFile(file);
+};
+
 export const loadConfig = (overrides: Partial<NightcutConfig> = {}): NightcutConfig => {
   const appRoot = resolve(process.env.NIGHTCUT_APP_ROOT ?? process.cwd());
   const dataDir = resolve(process.env.NIGHTCUT_DATA_DIR ?? join(appRoot, "data"));
@@ -83,7 +103,7 @@ export const loadConfig = (overrides: Partial<NightcutConfig> = {}): NightcutCon
     dataDir,
     appRoot,
     port: num(process.env.NIGHTCUT_PORT, 8080),
-    publicOrigin: process.env.NIGHTCUT_PUBLIC_ORIGIN ?? "http://127.0.0.1:8080",
+    publicOrigin: process.env.NIGHTCUT_PUBLIC_ORIGIN ?? `http://127.0.0.1:${num(process.env.NIGHTCUT_PORT, 8080)}`,
     rendererDir: resolve(process.env.NIGHTCUT_RENDERER_DIR ?? join(appRoot, "renderer")),
     entryPoint: resolve(process.env.NIGHTCUT_RENDERER_ENTRY ?? join(appRoot, "renderer", "src", "index.ts")),
     sampleProjectDir: resolve(
@@ -98,6 +118,8 @@ export const loadConfig = (overrides: Partial<NightcutConfig> = {}): NightcutCon
     assemblyAiKey: process.env.ASSEMBLYAI_API_KEY?.trim() || null,
     ffmpeg: process.env.NIGHTCUT_FFMPEG ?? "ffmpeg",
     ffprobe: process.env.NIGHTCUT_FFPROBE ?? "ffprobe",
+    providerMode: providerMode(process.env.NIGHTCUT_PROVIDER_MODE),
+    workerEnabled: !["0", "false"].includes((process.env.NIGHTCUT_WORKER_ENABLED ?? "1").trim().toLowerCase()),
     limits: {
       maxJobMinutes: num(process.env.NIGHTCUT_MAX_JOB_MINUTES, 180),
       maxAttemptsPerChunk: num(process.env.NIGHTCUT_MAX_ATTEMPTS, 3),
@@ -135,8 +157,3 @@ export const ensureDirectories = (dataDir: string): void => {
     mkdirSync(path, { recursive: true });
   }
 };
-
-export const isLoopback = (origin: string): boolean =>
-  /^https?:\/\/(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/.test(origin);
-
-export { bool };

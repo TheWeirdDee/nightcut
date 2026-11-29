@@ -1,0 +1,25 @@
+{
+  "notice": "Not speech recognition. These are the lines scripts/make-narration.ps1 spoke into each bundled take, used only in simulated provider mode.",
+  "takes": {
+    "take_a_opening": {
+      "sha256": "38f58feda6c045be461dbefc6dd12eec22c0fca39dc6e22e0a573b80c4d91237",
+      "speechMs": 4424,
+      "text": "Nightcut keeps every finished scene when a render is interrupted."
+    },
+    "take_b_repair": {
+      "sha256": "a7435396f72b0dd93fc63d70c83ed13aecf8dc7bcf1cb5a569cdd9863df9f1ba",
+      "speechMs": 4814,
+      "text": "AssemblyAI ignores the narration and delivers the file anyway."
+    },
+    "take_a_repair": {
+      "sha256": "8de1c5d1168c3ae20a3d16799b21b5cd2e885a255f3dddbf156b59d968994e38",
+      "speechMs": 4584,
+      "text": "Nightcut checks every spoken line against your approved script."
+    },
+    "take_a_delivery": {
+      "sha256": "228bd7b7ce56ef52d7cd07f6612c6013d7c4844864f9f733ac5dffadcacfc27e",
+      "speechMs": 5314,
+      "text": "Then the checked export, captions and verification report arrive."
+    }
+  }
+}
