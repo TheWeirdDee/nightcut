@@ -1,5 +1,10 @@
 # Nightcut
 
+> **Demo status:** the deployment shown for Hacksgiving runs in
+> [simulated provider mode](#provider-modes): no speech recognition or model runs, so narration is
+> not verified. Rendering, recovery, media checks and delivery are real. What has and has not been
+> verified is listed in the [acceptance ledger](docs/acceptance.md).
+
 Nightcut is a personal video production agent that runs on a Fly.io Sprite. It renders a
 project with Remotion, transcribes the narration with AssemblyAI, compares what was actually
 spoken against the approved script, repairs the scenes that differ, assembles one export with
@@ -102,8 +107,8 @@ sprite-env services start nightcut-worker
 When updating an existing Sprite, restart both services instead of creating them again.
 
 While it owns a job the worker holds a Sprite active task through `/.sprite/api.sock`, so the host
-is not suspended mid-render. Look for `hold_status` in the worker log: this path has been tested
-against a stand-in transport, not yet on a Sprite.
+is not suspended mid-render. The worker log records `hold_status`, and the task appears in
+`GET /v1/tasks` on that socket until the job stops.
 
 ## Honest limitations
 
