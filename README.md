@@ -33,8 +33,17 @@ process runs the durable job worker.
   exactly the declared frame count, plus MP4/SRT/VTT/JSON artefacts.
 - Owner authentication (scrypt), CSRF on mutations, SSE progress replay and range-served
   artefacts.
-- Production UI: landing, sign in, overview, projects, productions, review, deliveries,
-  settings, docs, status, privacy and demo.
+- A single ZIP per delivery with the MP4, captions, JSON and HTML reports and the checksum list.
+- Portable workspace backup (SQLite snapshot plus every referenced blob, all hashed) and a
+  restore that verifies every byte and only writes into an empty data directory.
+- A new-production screen: revision, replacement-take allowlist, render budget, provider consent,
+  a preflight that counts scenes, chunks, frames, transcription audio and disk, a render-time
+  estimate measured from earlier renders, and a confirmation showing the frozen brief hash.
+- Retention: the worker deletes finished productions once the retention days frozen into their
+  brief have passed. Projects can be deleted with their finished productions.
+- Production UI: landing, sign in, overview, projects (search, sort), new production,
+  productions (state, project and date filters, cursor pagination), review, deliveries
+  (filters, retention date), settings, docs, status, privacy and demo.
 
 ## Requirements
 
@@ -77,14 +86,28 @@ npm ci                      # server and renderer dependencies (npm workspace)
 npm run typecheck           # server and renderer
 npm test                    # API and pipeline tests; media ones are skipped without ffmpeg
 npm start                   # API + UI on 127.0.0.1:8080
-npm run worker              # durable job worker
-make smoke                  # real end-to-end production against a running server
+npm run worker              # durable job worker (second terminal)
+npm run smoke               # real end-to-end production against a running server
+npm run backup -- <new-dir>                 # snapshot ./data into a new directory
+npm run backup:verify -- <backup-dir>       # check every hash, write nothing
+npm run restore -- <backup-dir> <empty-dir> # restore into a fresh data directory
 node --env-file=.env scripts/acceptance-controls.mjs --mode controls  # pause/resume/cancel
 node --env-file=.env scripts/acceptance-controls.mjs --mode budget    # render cap stops the job
 node --env-file=.env scripts/acceptance-controls.mjs --mode profile   # brief survives a worker restart
 ```
 
-`make` targets wrap the same commands; `make help` lists them.
+`make` targets wrap the same commands; `make help` lists them. On Windows, where `make` is usually
+absent, the `npm run` scripts above do the same work.
+
+### Backup and restore
+
+`npm run backup -- /path/to/new-dir` writes a consistent SQLite snapshot (`VACUUM INTO`), a copy of
+every blob the snapshot refers to and a `manifest.json` that hashes both. The directory is
+self-contained: copy it off the Sprite with `sprite exec ... tar` or any file tool. To restore,
+point `NIGHTCUT_DATA_DIR` at an empty directory, run `npm run restore -- <backup-dir> <that-dir>`,
+then start the services. Restore checks every hash first, refuses a directory that already has a
+database, revokes all sessions and records a `backup.restored` event. The owner password is the one
+stored in the backup.
 
 ## Deploying to a Sprite
 
@@ -117,19 +140,22 @@ is not suspended mid-render. The worker log records `hold_status`, and the task 
   Model-selected repair has not been demonstrated live; the owner review path is the working path.
 - No AssemblyAI connector is authorized for the Sprite. Live mode can fall back to a direct owner
   key, which is not a Sprites connector.
-- Backups are `LOCAL_ONLY` because no object-storage credentials exist, and there is no restore
-  command.
+- Delivery backups made by the worker are `LOCAL_ONLY` because no object-storage credentials
+  exist. `npm run backup` makes a portable copy, but moving it off the Sprite is a manual step.
 - Only the bundled reviewed project can be imported: same composition, frame rate and size, using its
   bundled takes. There is no asset upload.
-- Files are not expired on a schedule; delete finished productions from their page.
-- The creator profile is recorded in each brief, but only its glossary changes verification.
+- Retention runs every ten minutes in the worker. It covers finished productions only; a
+  production waiting for review is never expired.
+- The creator profile is recorded in each brief. Its glossary changes verification and its
+  retention days decide when a finished production is deleted; the other preferences are recorded.
 - There is no separate public demo Sprite, so the demo screens describe the contract rather
   than serving a second environment.
 
 ## Layout
 
 ```
-apps/server/src      API, worker, pipeline, media, alignment, narration, connectors
+apps/server/src      API, worker, pipeline, media, alignment, narration, connectors,
+                     backup/restore, preflight, retention, delivery bundles
 apps/server/public   single-page production UI
 apps/server/test     unit, HTTP and pipeline tests (providers and renderer are test doubles)
 packages/gateway     Sprite connector + AssemblyAI/Ollama clients

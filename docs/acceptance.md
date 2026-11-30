@@ -1,6 +1,6 @@
 # Nightcut — acceptance ledger
 
-Updated 2026-11-29. A row says only what was observed, and where.
+Updated 2026-11-30. A row says only what was observed, and where.
 
 ## Read this first
 
@@ -15,6 +15,9 @@ The deployed system runs in **simulated provider mode**: no speech recognition a
 - **Local** — tests on Windows (Node 24.13.1) and in GitHub Actions on Ubuntu: real HTTP, SQLite and
   FFmpeg with a stand-in renderer and scripted providers.
 - **Earlier code** — Sprite observations made before the 2026-11-29 review (end of this file).
+- **Local macOS** — the completion pass of 2026-11-29 evening (macOS, Node 24.19.0, FFmpeg from
+  Homebrew, Chrome). This code was deployed to the Sprite on 2026-11-30 and passed the smoke run
+  listed below. Rows that cite only this source still are not Sprite evidence for the new features.
 
 Legend: **COMPLETE** = implemented and acceptance met · **PARTIAL** = implemented, acceptance not
 fully met · **NOT_MET** · **NOT_BUILT** · **BLOCKED_EXTERNAL** = needs an account, credit or owner
@@ -37,7 +40,15 @@ action.
 | Earlier deliveries | All 3 MP4, SRT, VTT, JSON and HTML files made by the earlier code download from the new deployment (they returned 404 before) |
 | Providers | Between deployment and 17:16 UTC: 30 provider calls, all `simulated`; 0 model calls |
 | Recording | 104.6 s, 1280×720, from `job_mx23k2jn6wlryo` including a real worker kill; not yet uploaded |
-| Secrets | A scan of all files and history for this machine's `.env` secrets, session key and common token formats found no matches. No third-party scanner was run |
+| Secrets | A scan of all files and history for this machine's `.env` secrets, session key and common token formats found no matches. Local macOS: gitleaks 8 over the full history (5 commits) and every changed file: no leaks |
+| Local macOS tests | `npm ci` from a clean copy, both type checks and 81/81 tests (67 earlier plus 14 new: backup, restore, preflight, filters, project deletion, retention, render estimate, aborted bundle download), 0 skipped; `npm audit` 0 |
+| Local macOS smoke | Server and worker on a fresh data directory in simulated mode with real Remotion: `job_mx27p7np8vlm9z` `DELIVERED` after an owner-approved take swap, 468,041 bytes |
+| Local macOS bundle | The delivery ZIP passed `unzip -t`, and `shasum -c checksums.sha256` matched the MP4, SRT, VTT and JSON |
+| Local macOS restore | `npm run backup`, `backup:verify` and `restore` into a separate data directory (9 blobs, 1 delivery); a second server on the restored directory served a bundle byte-identical to the original |
+| Local macOS browser | Headless Chrome: sign-in, project search, new-production preflight and confirmation, a production started from that screen, production and delivery filters, bundle download, no sideways scroll at 360 px on four screens, no console errors |
+
+| Completion pass, local | 2026-11-30, Windows, Node 24.13.1: `npm ci` (0 vulnerabilities), both type checks, 81/81 tests, 0 skipped |
+| Completion pass, Sprite | 2026-11-30: checkpoint `v13` taken first; 71 deployed files match the local files by SHA-256; `npm ci --omit=dev`; both services restarted, readiness all true. Smoke `--fix` `job_mx2ororxpkgtug`: `DELIVERED` in simulated mode, delivery `dlv_mx2osojyyt05yj`, 470,854 bytes, SHA-256 `76e41467…d51f6`. The new screens, ZIP bundle and restore were not exercised on the Sprite |
 
 ## Connector status
 
@@ -73,16 +84,16 @@ at least one connector". It does not define "using".
 | R06-F | Durable unattended execution | COMPLETE | Worker kill, task hold and script-driven runs on the Sprite | — |
 | R07-F | Failure recovery | PARTIAL | Interrupted work recovered on the Sprite; retry paths tested locally | Live Chromium kill |
 | R08-F | Model-directed repair | BLOCKED_EXTERNAL | Scripted model locally | Paid inference |
-| R09-F | Checkpoint and independent recovery | PARTIAL | A native checkpoint was created before deploying; database snapshot per delivery | No off-Sprite backup and no restore test |
+| R09-F | Checkpoint and independent recovery | PARTIAL | A native checkpoint was created before deploying; database snapshot per delivery. Local macOS: portable backup with every blob hashed, verified restore into a separate data directory that served identical files | Automatic off-Sprite target; restore into a second Sprite |
 | R10-F | Media QC | PARTIAL | Frame count, format, decode, duration PASS; silence and loudness WARN | Speech-silence is advisory; no reference comparison |
 | R11-F | Narration QC | BLOCKED_EXTERNAL | Deployment is simulated. Exact-match rule tested locally | Real transcription through a connector |
-| R12-F | Delivery | PARTIAL | Downloads and hashes verified on the Sprite | ZIP bundle, off-site backup |
-| R13-F | Production controls | PARTIAL | Pause, resume, cancel, review, delete verified | Revise in place; project and delivery deletion |
-| R14-F | Resource and privacy controls | PARTIAL | Render budget on the Sprite; other limits tested locally | Scheduled expiry, cost estimates |
-| R15-F | Real-time progress | COMPLETE | Live page updates on the Sprite, durable replay | No ETA estimate |
-| R16-F | Complete UX | PARTIAL | Browser run at desktop and 360 px | New-production screen, search and filters, accessibility audit |
+| R12-F | Delivery | PARTIAL | Downloads and hashes verified on the Sprite. Local macOS: one ZIP per delivery, checked with `unzip -t` and the bundled checksum list | Off-site backup; bundle not yet run on the Sprite |
+| R13-F | Production controls | PARTIAL | Pause, resume, cancel, review, delete verified. Local: project deletion with its finished productions, refused while one is active | Revise in place |
+| R14-F | Resource and privacy controls | PARTIAL | Render budget on the Sprite; other limits tested locally. Local: scheduled expiry from the retention days frozen in each brief; preflight reports billable quantities (audio seconds, model call cap, disk) | Prices in currency (no plan to price against); demo quota |
+| R15-F | Real-time progress | COMPLETE | Live page updates on the Sprite, durable replay. Local: render estimate measured from the production's own finished chunks, labelled estimated | — |
+| R16-F | Complete UX | PARTIAL | Browser run at desktop and 360 px. Local: new-production screen with preflight and confirmation; project search and sort; production filters with cursor pagination; delivery filters | Asset upload; full accessibility audit |
 | R17-F | Operational health | PARTIAL | Readiness and status on the Sprite | Cold wake, metrics, runbooks |
-| R18-F | Safety boundary | PARTIAL | Allowlisted actions, redaction | Dependency and secret scanning in CI |
+| R18-F | Safety boundary | PARTIAL | Allowlisted actions, redaction. CI now has `npm audit --audit-level=high` and a gitleaks job; both pass locally | First run in GitHub Actions |
 | R19-F | Judge evidence | PARTIAL | Recording made | Upload; no real-provider evidence |
 | R20-F | Repository and shipping | COMPLETE | Public, MIT, lockfile, CI passing | — |
 
@@ -101,7 +112,7 @@ at least one connector". It does not define "using".
 | T09 | Renderer failure | PARTIAL | Local classification and retry |
 | T10 | Wrong take | PARTIAL | Simulated on the Sprite; real transcripts only on earlier code |
 | T11 | Uncertain / no take | PARTIAL | Scripted locally |
-| T12 | Backup / restore | NOT_BUILT | — |
+| T12 | Backup / restore | PARTIAL | Local tests: identical bytes after restore, refusal of a non-empty target, corrupted blob and path-traversal manifest rejected; real CLI restore on macOS. Not run on a Sprite |
 | T13 | Technical QC | PARTIAL | Real exports pass; corrupted-media matrix not run |
 | T14 | Connector behaviour | PARTIAL | Model listing only |
 | T15 | Assembly and delivery | PARTIAL | Hashes verified; seams not auditioned |
@@ -112,7 +123,7 @@ at least one connector". It does not define "using".
 | T20 | Demo isolation | NOT_BUILT | — |
 | T21 | UX audit | PARTIAL | Browser checks; no accessibility audit |
 | T22 | Operations | PARTIAL | Deploy, restart and automatic service restart; cold wake and rollback not tested |
-| T23 | Secrets and dependencies | PARTIAL | Local scan and audit |
+| T23 | Secrets and dependencies | PARTIAL | Local gitleaks and audit; CI jobs added, not yet run |
 | T24 | Evidence | PARTIAL | Recording made, not published |
 | T25 | Repository | COMPLETE | Pushed; CI passing; clean-copy install |
 
@@ -164,6 +175,13 @@ Found while deploying and recording:
 
 35. The sign-in response omitted the provider mode, so the simulated-mode banner was missing right
     after sign-in. The smoke script also printed simulated narration as passed and heard.
+
+Found in the completion pass:
+
+36. On a new data directory, the web and worker processes starting together crashed the web process
+    with `database is locked`: SQLite does not call the busy handler while another connection
+    switches the file to WAL. The schema is now applied with a bounded retry.
+37. `npm start` was documented but not defined, so it failed, and Windows has no `make`.
 
 ## Earlier code: Sprite observations kept for the record
 

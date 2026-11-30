@@ -12,6 +12,7 @@ import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { crc32 } from "node:zlib";
 import { createApi, ensureOwner } from "../src/api.ts";
 import { directories, ensureDirectories, loadConfig, type NightcutConfig } from "../src/config.ts";
 import type { ConnectorSet } from "../src/connectors.ts";
@@ -20,6 +21,34 @@ import { BlobStore } from "../src/media.ts";
 import { runJob, type Lease } from "../src/pipeline.ts";
 import type { AssemblyAiClient } from "../../../packages/gateway/src/assemblyai.ts";
 import type { OllamaClient } from "../../../packages/gateway/src/ollama.ts";
+
+/** Reads a stored ZIP through its central directory and checks every CRC. */
+export const readZip = (archive: Buffer): Map<string, Buffer> => {
+  const end = archive.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
+  if (end < 0) throw new Error("No end of central directory record.");
+  const count = archive.readUInt16LE(end + 10);
+  let cursor = archive.readUInt32LE(end + 16);
+  const members = new Map<string, Buffer>();
+  for (let index = 0; index < count; index += 1) {
+    if (archive.readUInt32LE(cursor) !== 0x02014b50) throw new Error(`Bad central record ${index}.`);
+    const method = archive.readUInt16LE(cursor + 10);
+    const crc = archive.readUInt32LE(cursor + 16);
+    const size = archive.readUInt32LE(cursor + 20);
+    const nameLength = archive.readUInt16LE(cursor + 28);
+    const extraLength = archive.readUInt16LE(cursor + 30);
+    const commentLength = archive.readUInt16LE(cursor + 32);
+    const local = archive.readUInt32LE(cursor + 42);
+    const name = archive.subarray(cursor + 46, cursor + 46 + nameLength).toString("utf8");
+    if (method !== 0) throw new Error(`${name} is not stored.`);
+    if (archive.readUInt32LE(local) !== 0x04034b50) throw new Error(`Bad local header for ${name}.`);
+    const dataStart = local + 30 + archive.readUInt16LE(local + 26) + archive.readUInt16LE(local + 28);
+    const data = archive.subarray(dataStart, dataStart + size);
+    if (crc32(data) !== crc) throw new Error(`CRC mismatch for ${name}.`);
+    members.set(name, data);
+    cursor += 46 + nameLength + extraLength + commentLength;
+  }
+  return members;
+};
 
 export const OWNER = { login: "owner@example.test", password: "correct-horse-battery" };
 

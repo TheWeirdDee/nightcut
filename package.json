@@ -11,8 +11,13 @@
     "node": ">=24"
   },
   "scripts": {
+    "start": "node apps/server/src/server.ts",
     "server": "node apps/server/src/server.ts",
     "worker": "node apps/server/src/worker.ts",
+    "smoke": "node --env-file-if-exists=.env scripts/smoke.mjs --timeout 10 --fix",
+    "backup": "node apps/server/src/backup-cli.ts create",
+    "backup:verify": "node apps/server/src/backup-cli.ts verify",
+    "restore": "node apps/server/src/backup-cli.ts restore",
     "typecheck": "tsc --noEmit -p tsconfig.json && tsc --noEmit -p renderer/tsconfig.json",
     "manifest": "node scripts/build-sample-manifest.mjs",
     "check": "node packages/gateway/scripts/check-connectors.mjs",

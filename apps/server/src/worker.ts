@@ -7,6 +7,7 @@ import { BlobStore } from "./media.ts";
 import { resolveConnectors, type ConnectorSet } from "./connectors.ts";
 import { startSpriteHold, type SpriteHold } from "./hold.ts";
 import { LeaseLostError, runJob, type Lease } from "./pipeline.ts";
+import { expireProductions, RETENTION_SWEEP_MS } from "./retention.ts";
 import { killActiveRenders } from "./runner.ts";
 
 /**
@@ -157,6 +158,22 @@ const heartbeat = (): void => {
   }
 };
 
+let sweeping = false;
+
+/** Removes finished productions past their retention date. Never overlaps itself. */
+const sweepRetention = async (connectors: ConnectorSet): Promise<void> => {
+  if (sweeping) return;
+  sweeping = true;
+  try {
+    const { expired, failed } = await expireProductions({ db, config, blobs, connectors });
+    if (expired.length > 0 || failed.length > 0) log("retention_sweep", { expired, failed });
+  } catch (error) {
+    log("retention_sweep_failed", { detail: error instanceof Error ? error.message : String(error) });
+  } finally {
+    sweeping = false;
+  }
+};
+
 const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
 const CONNECTOR_TTL_MS = 120_000;
 
@@ -186,7 +203,12 @@ const main = async (): Promise<void> => {
     });
     return connectors;
   };
-  await currentConnectors();
+  await sweepRetention(await currentConnectors());
+  setInterval(() => {
+    currentConnectors()
+      .then(sweepRetention)
+      .catch((error: unknown) => log("retention_sweep_failed", { detail: error instanceof Error ? error.message : String(error) }));
+  }, RETENTION_SWEEP_MS);
 
   while (!stopping) {
     let lease: Lease | null = null;

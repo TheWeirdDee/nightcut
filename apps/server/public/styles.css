@@ -132,6 +132,8 @@ code, .mono { font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace; 
 .divider { height: 1px; background: var(--border); margin: 16px 0; }
 .stack { display: grid; gap: 10px; }
 .row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.filters { margin-bottom: 14px; }
+.filters > select, .filters > input { width: auto; flex: 1 1 180px; max-width: 260px; }
 .spacer { flex: 1; }
 
 /* ---------- buttons and forms ---------- */

@@ -701,26 +701,49 @@ const importPanel = () => {
   );
 };
 
+const projectCard = (project) =>
+  panel(
+    null,
+    el("h3", {}, el("a", { href: `/app/projects/${project.id}` }, project.name)),
+    el("p", { class: "small muted", text: `${project.composition_id} · ${project.versions} revision(s) · source ${project.registered_source_id}` }),
+    el("p", { class: "mono-line", text: `manifest ${short(project.latest_hash)}` }),
+    el("p", { class: "small muted", text: `Registered ${fmtTime(project.created_at)}` }),
+  );
+
 const projects = async () => {
   const data = await api("/api/v1/projects");
+  const search = el("input", { id: "pj-search", type: "search", placeholder: "Search by name or composition" });
+  const sort = el("select", { id: "pj-sort" }, [el("option", { value: "newest" }, "Newest first"), el("option", { value: "name" }, "Name A to Z")]);
+  const results = el("div", { "aria-live": "polite" });
+  const draw = () => {
+    const needle = search.value.trim().toLowerCase();
+    const shown = data.projects
+      .filter((project) => !needle || `${project.name} ${project.composition_id}`.toLowerCase().includes(needle))
+      .sort((a, b) => (sort.value === "name" ? a.name.localeCompare(b.name) : b.created_at.localeCompare(a.created_at)));
+    results.replaceChildren(
+      shown.length ? el("div", { class: "grid cols-2" }, shown.map(projectCard)) : empty("No projects match your search.", "Try a shorter search."),
+    );
+  };
+  search.addEventListener("input", draw);
+  sort.addEventListener("change", draw);
+  draw();
+
   const body = el(
     "div",
     { class: "content" },
     pageHead("Projects", "Validated manifests and their revisions.", [el("a", { class: "button", href: "/app/productions" }, "Productions")]),
     data.projects.length
-      ? el(
-          "div",
-          { class: "grid cols-2" },
-          data.projects.map((project) =>
-            panel(
-              null,
-              el("h3", {}, el("a", { href: `/app/projects/${project.id}` }, project.name)),
-              el("p", { class: "small muted", text: `${project.composition_id} · ${project.versions} revision(s) · source ${project.registered_source_id}` }),
-              el("p", { class: "mono-line", text: `manifest ${short(project.latest_hash)}` }),
-              el("p", { class: "small muted", text: `Registered ${fmtTime(project.created_at)}` }),
-            ),
+      ? [
+          el(
+            "div",
+            { class: "row filters", role: "search" },
+            el("label", { class: "sr-only", for: "pj-search", text: "Search projects" }),
+            search,
+            el("label", { class: "sr-only", for: "pj-sort", text: "Sort projects" }),
+            sort,
           ),
-        )
+          results,
+        ]
       : empty("No projects imported.", "Register the sample project to get a working production in one step."),
     el("div", { style: "height:14px" }),
     importPanel(),
@@ -733,41 +756,31 @@ const projectDetail = async (id) => {
   const manifest = data.manifest;
   const latestVersionId = data.project.versions[0]?.id;
   const note = el("div", {});
-
-  const startButton = el(
+  const startButton = latestVersionId
+    ? el("a", { class: "button primary", href: `/app/projects/${id}/productions/new` }, "New production")
+    : el("button", { class: "primary", disabled: true }, "New production");
+  const deleteButton = el(
     "button",
     {
-      class: "primary",
-      disabled: !latestVersionId,
       onclick: async (event) => {
         const button = event.currentTarget;
-        clear(note);
-        const sharing =
-          state.session?.providerMode === "simulated"
-            ? "Simulated provider mode: nothing is sent to a provider and narration is not verified."
-            : "Rendered audio is sent to AssemblyAI and bounded redacted diagnostics to the model provider.";
-        if (!confirm(`Start production?\n\nThe approved brief freezes the source, script, takes and output settings. ${sharing}`)) return;
+        const typed = prompt(`Permanently delete ${data.project.name} and all ${data.productionCount} of its productions? This removes Nightcut's copies and requests provider cleanup. Type DELETE to confirm.`);
+        if (typed !== "DELETE") return;
         button.disabled = true;
-        button.textContent = "Checking resources…";
+        clear(note);
         try {
-          const brief = await api(`/api/v1/projects/${id}/briefs`, {
-            method: "POST",
-            body: { versionId: latestVersionId, allowApprovedTakeSwap: true, consent: true },
-          });
-          const job = await api("/api/v1/jobs", {
-            method: "POST",
-            body: { briefId: brief.briefId, briefHash: brief.hash, consentConfirmed: true },
-            idempotencyKey: crypto.randomUUID(),
-          });
-          navigate(`/app/productions/${job.jobId}`);
+          const result = await api(`/api/v1/projects/${id}`, { method: "DELETE", body: { confirm: "DELETE" } });
+          if (result.unresolvedProviderTranscripts.length) {
+            alert(`Deleted from Nightcut. The provider did not confirm deletion of: ${result.unresolvedProviderTranscripts.join(", ")}`);
+          }
+          navigate("/app/projects");
         } catch (error) {
           formError(note, error);
           button.disabled = false;
-          button.textContent = "Start production";
         }
       },
     },
-    "Start production",
+    "Delete project",
   );
 
   const body = el(
@@ -775,6 +788,7 @@ const projectDetail = async (id) => {
     { class: "content" },
     pageHead(data.project.name, `${manifest?.compositionId ?? data.project.composition_id} · source ${data.project.registered_source_id}`, [
       el("a", { class: "button", href: "/app/projects" }, "All projects"),
+      deleteButton,
       startButton,
     ]),
     note,
@@ -832,10 +846,212 @@ const projectDetail = async (id) => {
       "Productions",
       data.jobs.length
         ? el("div", { class: "table-wrap" }, el("table", {}, el("thead", {}, el("tr", {}, el("th", { text: "Production" }), el("th", { text: "State" }), el("th", { text: "Updated" }), el("th", { text: "Failure" }))), el("tbody", {}, data.jobs.map(jobRow))))
-        : empty("No productions for this project.", "Start one from the button above."),
+        : empty("No productions for this project.", "Start one with New production above."),
     ),
   );
   return shell("/app/projects", "Project", body);
+};
+
+const fmtSeconds = (seconds) => {
+  if (seconds === null || seconds === undefined) return "unknown";
+  if (seconds < 90) return `${Math.round(seconds)} s`;
+  return `${Math.floor(seconds / 60)} min ${Math.round(seconds % 60)} s`;
+};
+
+const labelled = (id, label, control, hint) =>
+  el("div", { class: "field" }, el("label", { for: id, text: label }), control, hint ? el("div", { class: "field-hint", id: `${id}-hint`, text: hint }) : null);
+
+const preflightView = (data) =>
+  el(
+    "div",
+    {},
+    data.blockers.length
+      ? el("div", { class: "alert error", role: "alert" }, el("strong", { text: "Cannot start:" }), el("ul", {}, data.blockers.map((reason) => el("li", { text: reason }))))
+      : el("div", { class: "alert success" }, el("strong", { text: "Ready for production." })),
+    el(
+      "dl",
+      { class: "kv" },
+      el("dt", { text: "Scenes" }),
+      el("dd", { text: `${data.scenes} (${data.narratedScenes} narrated)` }),
+      el("dt", { text: "Render chunks" }),
+      el("dd", { text: String(data.chunks) }),
+      el("dt", { text: "Frames" }),
+      el("dd", { text: `${data.frames} · ${data.durationSeconds.toFixed(2)} s` }),
+      el("dt", { text: "Render time" }),
+      el("dd", { text: data.render.estimatedSeconds === null ? "No estimate yet" : `about ${fmtSeconds(data.render.estimatedSeconds)} (estimated)` }),
+      el("dt", { text: "Audio sent for transcription" }),
+      el("dd", { text: data.provider.mode === "simulated" ? "none (simulated)" : `about ${fmtSeconds(data.provider.speechSecondsUpperBound)} before repairs` }),
+      el("dt", { text: "Model call cap" }),
+      el("dd", { text: data.provider.mode === "simulated" ? "none (simulated)" : String(data.provider.modelCallCap) }),
+      el("dt", { text: "Disk" }),
+      el("dd", { text: `${fmtBytes(data.disk.usedBytes)} used of ${data.disk.limitBytes ? fmtBytes(data.disk.limitBytes) : "no limit"} · ${fmtBytes(data.disk.freeBytes)} free` }),
+    ),
+    el("p", { class: "small muted", style: "margin-top:10px", text: `${data.render.basis} ${data.provider.note}` }),
+  );
+
+const newProduction = async (id) => {
+  const [data, budgets] = await Promise.all([api(`/api/v1/projects/${id}`), api("/api/v1/budgets")]);
+  const versions = data.project.versions;
+  const back = el("a", { class: "button", href: `/app/projects/${id}` }, "Back to project");
+  if (!versions.length || !data.manifest) {
+    return shell("/app/projects", "New production", el("div", { class: "content" }, pageHead("New production", data.project.name, [back]), empty("Select an approved script and a renderable composition.", "This project has no validated revision yet.")));
+  }
+
+  const simulated = state.session?.providerMode === "simulated";
+  const maxMinutes = budgets.effective.maxJobMinutes;
+  const version = el(
+    "select",
+    { id: "np-version" },
+    versions.map((entry, index) => el("option", { value: entry.id }, `${index === 0 ? "Latest" : "Earlier"} · ${short(entry.manifest_hash)} · ${fmtTime(entry.created_at)}`)),
+  );
+  const swap = el("input", { id: "np-swap", type: "checkbox", checked: true, "aria-describedby": "np-swap-hint" });
+  const budget = el("input", { id: "np-budget", type: "number", min: "0.25", max: String(maxMinutes), step: "0.25", value: String(maxMinutes), "aria-describedby": "np-budget-hint" });
+  const consent = el("input", { id: "np-consent", type: "checkbox", required: true });
+  const preflightBox = el("div", { "aria-live": "polite" });
+  const feedback = el("div", {});
+  const confirmBox = el("div", {});
+  const review = el("button", { class: "primary", type: "submit" }, "Review brief");
+  let preflight = null;
+  let preflightRequest = 0;
+
+  const loadPreflight = async () => {
+    const request = (preflightRequest += 1);
+    preflight = null;
+    review.disabled = true;
+    preflightBox.replaceChildren(el("p", { class: "small muted", text: "Checking available resources and connectors…" }));
+    try {
+      const result = await api(`/api/v1/projects/${id}/preflight?versionId=${encodeURIComponent(version.value)}`);
+      if (request !== preflightRequest) return;
+      preflight = result;
+      preflightBox.replaceChildren(preflightView(preflight));
+      review.disabled = preflight.blockers.length > 0;
+    } catch (error) {
+      if (request !== preflightRequest) return;
+      preflightBox.replaceChildren(errorPanel(error));
+    }
+  };
+  version.addEventListener("change", () => {
+    clear(confirmBox);
+    void loadPreflight();
+  });
+
+  const allowlist = data.manifest.scenes
+    .filter((scene) => scene.narration)
+    .map((scene) => `${scene.label}: ${scene.narration.approvedAssetIds.join(", ")}`)
+    .join(" · ");
+
+  const showConfirmation = (brief) => {
+    const startButton = el("button", { class: "primary", type: "button" }, "Start production");
+    const cancelButton = el("button", { type: "button", onclick: () => { clear(confirmBox); review.disabled = false; } }, "Back");
+    const note = el("div", {});
+    startButton.addEventListener("click", async () => {
+      startButton.disabled = true;
+      startButton.textContent = "Starting…";
+      try {
+        const job = await api("/api/v1/jobs", {
+          method: "POST",
+          body: { briefId: brief.briefId, briefHash: brief.hash, consentConfirmed: true },
+          idempotencyKey: crypto.randomUUID(),
+        });
+        navigate(`/app/productions/${job.jobId}`);
+      } catch (error) {
+        formError(note, error);
+        startButton.disabled = false;
+        startButton.textContent = "Start production";
+      }
+    });
+    const policy = brief.snapshot.policy;
+    confirmBox.replaceChildren(
+      panel(
+        "Start production?",
+        el("p", { class: "small muted", text: "These settings are frozen into the brief. Later profile or budget changes do not affect this production." }),
+        el(
+          "dl",
+          { class: "kv" },
+          el("dt", { text: "Brief hash" }),
+          el("dd", { class: "mono-line", text: brief.hash }),
+          el("dt", { text: "Output" }),
+          el("dd", { text: `${brief.snapshot.outputProfile.width} × ${brief.snapshot.outputProfile.height} @ ${brief.snapshot.outputProfile.fps} fps, H.264 + AAC` }),
+          el("dt", { text: "Approved take swaps" }),
+          el("dd", { text: policy.allowApprovedTakeSwap ? "allowed" : "not allowed: a wrong take stops for your review" }),
+          el("dt", { text: "Render budget (hard cap)" }),
+          el("dd", { text: `${policy.maxRenderMinutes} min` }),
+          el("dt", { text: "Retries" }),
+          el("dd", { text: `${policy.maxAttemptsPerChunk} attempts per chunk, ${policy.maxRepairCycles} repair cycles` }),
+          el("dt", { text: "Estimate" }),
+          el("dd", { text: preflight?.render.estimatedSeconds === null || !preflight ? "No estimate yet" : `about ${fmtSeconds(preflight.render.estimatedSeconds)} (estimated)` }),
+          el("dt", { text: "Data sharing" }),
+          el("dd", { text: brief.snapshot.consent.statement }),
+        ),
+        note,
+        el("div", { class: "row", style: "margin-top:12px" }, startButton, cancelButton),
+      ),
+    );
+    startButton.focus();
+  };
+
+  const form = el(
+    "form",
+    {
+      onsubmit: async (event) => {
+        event.preventDefault();
+        clear(feedback);
+        clear(confirmBox);
+        const minutes = Number(budget.value);
+        if (!Number.isFinite(minutes) || minutes < 0.25 || minutes > maxMinutes) {
+          feedback.append(el("div", { class: "alert error", role: "alert" }, el("strong", { text: `The render budget must be between 0.25 and ${maxMinutes} minutes.` })));
+          return;
+        }
+        review.disabled = true;
+        review.textContent = "Freezing brief…";
+        try {
+          const brief = await api(`/api/v1/projects/${id}/briefs`, {
+            method: "POST",
+            body: { versionId: version.value, allowApprovedTakeSwap: swap.checked, consent: consent.checked, maxRenderMinutes: minutes },
+          });
+          showConfirmation(brief);
+        } catch (error) {
+          formError(feedback, error);
+          review.disabled = false;
+        } finally {
+          review.textContent = "Review brief";
+        }
+      },
+    },
+    labelled("np-version", "Revision", version),
+    el(
+      "div",
+      { class: "field" },
+      el("label", { class: "inline-check", for: "np-swap" }, swap, "Allow Nightcut to swap in an approved replacement take"),
+      el("div", { class: "field-hint", id: "np-swap-hint", text: allowlist ? `Replacement allowlist: ${allowlist}` : "This project has no narrated scenes." }),
+    ),
+    labelled("np-budget", "Render budget in minutes (hard cap)", budget, `The worker stops the production when rendering passes this. The service maximum is ${maxMinutes} min.`),
+    el(
+      "div",
+      { class: "field" },
+      el(
+        "label",
+        { class: "inline-check", for: "np-consent" },
+        consent,
+        simulated
+          ? "I understand this production runs in simulated provider mode: nothing is sent to a provider and narration is not verified."
+          : "I agree that rendered audio is sent to AssemblyAI and bounded, redacted diagnostics to the model provider.",
+      ),
+    ),
+    feedback,
+    review,
+  );
+
+  const body = el(
+    "div",
+    { class: "content" },
+    pageHead("New production", `${data.project.name} · ${data.manifest.compositionId}`, [back]),
+    el("div", { class: "grid cols-2" }, panel("Brief", form), panel("Preflight", preflightBox)),
+    confirmBox,
+    scenePlanPanel(data.manifest),
+  );
+  void loadPreflight();
+  return shell("/app/projects", "New production", body);
 };
 
 const scenePlanPanel = (manifest) =>
@@ -872,24 +1088,92 @@ const scenePlanPanel = (manifest) =>
 
 // ---------------------------------------------------------------- productions
 
+const PRODUCTION_STATES = ["QUEUED", "PREPARING", "RENDERING", "VERIFYING", "REPAIRING", "ASSEMBLING", "FINAL_VERIFYING", "BACKING_UP", "PAUSING", "PAUSED", "NEEDS_INPUT", "CANCELLING", "CANCELLED", "FAILED", "DELIVERED"];
+
 const productions = async () => {
-  const data = await api("/api/v1/jobs?limit=50");
+  const projectList = (await api("/api/v1/projects")).projects;
+  const stateFilter = el("select", { id: "pf-state" }, el("option", { value: "" }, "Any state"), PRODUCTION_STATES.map((value) => el("option", { value }, humanState(value))));
+  const projectFilter = el("select", { id: "pf-project" }, el("option", { value: "" }, "Any project"), projectList.map((project) => el("option", { value: project.id }, project.name)));
+  const sinceFilter = el("select", { id: "pf-since" }, [
+    el("option", { value: "" }, "Any date"),
+    el("option", { value: "1" }, "Last 24 hours"),
+    el("option", { value: "7" }, "Last 7 days"),
+    el("option", { value: "30" }, "Last 30 days"),
+  ]);
+  const results = el("div", { "aria-live": "polite" });
+  const more = el("button", { type: "button" }, "Load more");
+  let cursor = null;
+  let rows = [];
+  // Only the newest request may draw: a slow answer for old filters is dropped.
+  let latest = 0;
+
+  const query = () => {
+    const params = new URLSearchParams({ limit: "25" });
+    if (stateFilter.value) params.set("state", stateFilter.value);
+    if (projectFilter.value) params.set("projectId", projectFilter.value);
+    if (sinceFilter.value) params.set("since", new Date(Date.now() - Number(sinceFilter.value) * 86_400_000).toISOString());
+    if (cursor) params.set("cursor", cursor);
+    return `/api/v1/jobs?${params}`;
+  };
+  const draw = () => {
+    const filtered = Boolean(stateFilter.value || projectFilter.value || sinceFilter.value);
+    results.replaceChildren(
+      rows.length
+        ? el(
+            "div",
+            { class: "table-wrap" },
+            el(
+              "table",
+              {},
+              el("thead", {}, el("tr", {}, el("th", { text: "Production" }), el("th", { text: "State" }), el("th", { text: "Updated" }), el("th", { text: "Failure" }))),
+              el("tbody", {}, rows.map(jobRow)),
+            ),
+          )
+        : filtered
+          ? empty("No productions match these filters.", "Clear a filter to see more.")
+          : empty("No productions yet.", "Open a project and start one."),
+      cursor ? el("div", { style: "margin-top:12px" }, more) : null,
+    );
+  };
+  const load = async (reset) => {
+    if (reset) {
+      cursor = null;
+      rows = [];
+    }
+    const request = (latest += 1);
+    more.disabled = true;
+    try {
+      const page = await api(query());
+      if (request !== latest) return;
+      rows = rows.concat(page.jobs);
+      cursor = page.nextCursor;
+      draw();
+    } catch (error) {
+      if (request !== latest) return;
+      results.replaceChildren(errorPanel({ ...error, message: "Could not load productions. Retry." }));
+    } finally {
+      if (request === latest) more.disabled = false;
+    }
+  };
+  for (const control of [stateFilter, projectFilter, sinceFilter]) control.addEventListener("change", () => void load(true));
+  more.addEventListener("click", () => void load(false));
+  await load(true);
+
   const body = el(
     "div",
     { class: "content" },
     pageHead("Productions", "Every production, newest first.", [el("a", { class: "button", href: "/app/projects" }, "Projects")]),
-    data.jobs.length
-      ? el(
-          "div",
-          { class: "table-wrap" },
-          el(
-            "table",
-            {},
-            el("thead", {}, el("tr", {}, el("th", { text: "Production" }), el("th", { text: "State" }), el("th", { text: "Updated" }), el("th", { text: "Failure" }))),
-            el("tbody", {}, data.jobs.map(jobRow)),
-          ),
-        )
-      : empty("No productions yet.", "Open a project and start one."),
+    el(
+      "div",
+      { class: "row filters", role: "search" },
+      el("label", { class: "sr-only", for: "pf-state", text: "Filter by state" }),
+      stateFilter,
+      el("label", { class: "sr-only", for: "pf-project", text: "Filter by project" }),
+      projectFilter,
+      el("label", { class: "sr-only", for: "pf-since", text: "Filter by date" }),
+      sinceFilter,
+    ),
+    results,
   );
   return shell("/app/productions", "Productions", body);
 };
@@ -1069,6 +1353,12 @@ const productionDetail = async (id) => {
         el("span", { text: `Scenes verified ${job.counts?.verifiedScenes ?? 0}/${job.counts?.scenes ?? 0}` }),
         el("span", { text: `Chunks committed ${job.counts?.committedChunks ?? 0}/${job.counts?.chunks ?? 0}` }),
         el("span", { text: job.lease?.workerId ? `Lease held by ${job.lease.workerId}` : "No active worker lease" }),
+        job.renderEta
+          ? el("span", {
+              title: job.renderEta.basis,
+              text: job.renderEta.seconds === null ? job.renderEta.basis : `Rendering left: about ${fmtSeconds(job.renderEta.seconds)} (estimated)`,
+            })
+          : null,
       ),
     ),
     el(
@@ -1373,37 +1663,61 @@ const reviewScreen = async (id) => {
 
 // ------------------------------------------------------------------ deliveries
 
+const deliveryRow = (delivery) =>
+  el(
+    "tr",
+    {},
+    el("td", {}, el("a", { href: `/app/deliveries/${delivery.id}` }, delivery.id)),
+    el("td", {}, delivery.projectName, delivery.manifest.providerMode === "simulated" ? [" ", badge("SIMULATED", "warning")] : null),
+    el("td", { class: "small muted", text: fmtTime(delivery.verifiedAt) }),
+    el("td", { class: "small muted", text: fmtBytes(delivery.manifest.output.bytes) }),
+    el("td", {}, badge(delivery.manifest.backup.state, delivery.manifest.backup.state === "LOCAL_ONLY" ? "warning" : "success")),
+    el("td", { class: "small muted", text: delivery.expiresAt ? fmtTime(delivery.expiresAt) : "kept" }),
+  );
+
 const deliveriesScreen = async () => {
   const data = await api("/api/v1/deliveries");
+  const projectNames = [...new Set(data.deliveries.map((delivery) => delivery.projectName))].sort();
+  const projectFilter = el("select", { id: "df-project" }, el("option", { value: "" }, "Any project"), projectNames.map((name) => el("option", { value: name }, name)));
+  const modeFilter = el("select", { id: "df-mode" }, [
+    el("option", { value: "" }, "Any provider mode"),
+    el("option", { value: "live" }, "Live providers"),
+    el("option", { value: "simulated" }, "Simulated"),
+  ]);
+  const results = el("div", { "aria-live": "polite" });
+  const head = el("thead", {}, el("tr", {}, el("th", { text: "Delivery" }), el("th", { text: "Project" }), el("th", { text: "Verified" }), el("th", { text: "Size" }), el("th", { text: "Backup" }), el("th", { text: "Retention" })));
+  const draw = () => {
+    const shown = data.deliveries.filter(
+      (delivery) =>
+        (!projectFilter.value || delivery.projectName === projectFilter.value) &&
+        (!modeFilter.value || (delivery.manifest.providerMode === "simulated" ? "simulated" : "live") === modeFilter.value),
+    );
+    results.replaceChildren(
+      shown.length
+        ? el("div", { class: "table-wrap" }, el("table", {}, head, el("tbody", {}, shown.map(deliveryRow))))
+        : empty("No deliveries match your filters.", "Clear a filter to see more."),
+    );
+  };
+  projectFilter.addEventListener("change", draw);
+  modeFilter.addEventListener("change", draw);
+  draw();
+
   const body = el(
     "div",
     { class: "content" },
     pageHead("Deliveries", "Verified exports with captions and a report."),
     data.deliveries.length
-      ? el(
-          "div",
-          { class: "table-wrap" },
+      ? [
           el(
-            "table",
-            {},
-            el("thead", {}, el("tr", {}, el("th", { text: "Delivery" }), el("th", { text: "Project" }), el("th", { text: "Verified" }), el("th", { text: "Size" }), el("th", { text: "Backup" }))),
-            el(
-              "tbody",
-              {},
-              data.deliveries.map((delivery) =>
-                el(
-                  "tr",
-                  {},
-                  el("td", {}, el("a", { href: `/app/deliveries/${delivery.id}` }, delivery.id)),
-                  el("td", {}, delivery.projectName, delivery.manifest.providerMode === "simulated" ? [" ", badge("SIMULATED", "warning")] : null),
-                  el("td", { class: "small muted", text: fmtTime(delivery.verifiedAt) }),
-                  el("td", { class: "small muted", text: fmtBytes(delivery.manifest.output.bytes) }),
-                  el("td", {}, badge(delivery.manifest.backup.state, delivery.manifest.backup.state === "LOCAL_ONLY" ? "warning" : "success")),
-                ),
-              ),
-            ),
+            "div",
+            { class: "row filters", role: "search" },
+            el("label", { class: "sr-only", for: "df-project", text: "Filter by project" }),
+            projectFilter,
+            el("label", { class: "sr-only", for: "df-mode", text: "Filter by provider mode" }),
+            modeFilter,
           ),
-        )
+          results,
+        ]
       : empty("No finished exports yet.", "A delivery is created only after every required check passes."),
   );
   return shell("/app/deliveries", "Deliveries", body);
@@ -1466,6 +1780,7 @@ const deliveryDetail = async (id) => {
         el(
           "div",
           { class: "stack" },
+          el("a", { class: "button primary", href: `/api/v1/deliveries/${data.id}/bundle.zip`, download: "" }, "Download everything (.zip)"),
           data.files.map((file) =>
             el(
               "a",
@@ -1577,7 +1892,7 @@ const profileSettings = async () => {
   const body = el(
     "div",
     { class: "content" },
-    pageHead("Settings", "Preferences are frozen into each new brief. Only the glossary changes how a production is checked: the manifest defines resolution and frame rate, and retention is recorded but not yet automated."),
+    pageHead("Settings", "Preferences are frozen into each new brief. Only the glossary changes how a production is checked: the manifest defines resolution and frame rate, and the worker deletes finished productions once the retention period frozen into their brief has passed."),
     settingsNav("/app/settings/profile"),
     panel(
       "Creator profile",
@@ -1753,14 +2068,14 @@ const dataSettings = async () => {
         el(
           "ul",
           { class: "small muted" },
-          el("li", { text: "Nightcut does not expire files on a schedule yet. Projects, productions and deliveries stay until you delete them." }),
+          el("li", { text: "Every ten minutes the worker deletes finished productions whose retention period has passed. The period is the one frozen into each production's brief from your profile, and the Deliveries list shows each date. Productions waiting for review are never expired." }),
           el("li", { text: "The disk limit on the Budgets screen stops new work before the volume fills." }),
-          el("li", { text: "Backups are local to this Sprite until an off-Sprite target is configured." }),
+          el("li", { text: "Delivery backups are local to this Sprite. npm run backup writes a portable, hash-verified copy of the workspace that you can move off the Sprite, and npm run restore restores it into an empty data directory." }),
         ),
       ),
       panel(
         "Deletion",
-        el("p", { class: "small muted", text: "Delete a finished production from its page. This removes its records, working files, delivery and every stored file no other production uses. Usage totals are kept. Provider transcripts are deleted after each check; any the provider has not confirmed are retried and reported. Backup snapshots taken for other productions may still hold this production's metadata." }),
+        el("p", { class: "small muted", text: "Delete a finished production from its page, or a project with all its finished productions from the project page. This removes its records, working files, delivery and every stored file no other production uses. Usage totals are kept. Provider transcripts are deleted after each check; any the provider has not confirmed are retried and reported. Backup snapshots taken for other productions may still hold this production's metadata." }),
       ),
     ),
   );
@@ -1806,7 +2121,7 @@ const docs = async () => {
         el("li", { text: "English narration only. No streaming, sync or dictation transcription." }),
         el("li", { text: "Black, freeze and loudness results are advisory against the recorded thresholds, not broadcast certification." }),
         el("li", { text: "Transcription proves words, not performance quality or intent." }),
-        el("li", { text: "Off-Sprite backup requires an S3-compatible target; without one, deliveries are marked LOCAL_ONLY." }),
+        el("li", { text: "Automatic off-Sprite backup requires an S3-compatible target; without one, deliveries are marked LOCAL_ONLY. A portable backup can be made and restored by hand with npm run backup and npm run restore." }),
         el("li", { text: "The model cannot run commands, edit code, add assets, spend money or publish." }),
       ),
     ),
@@ -1951,6 +2266,7 @@ const routes = [
   { pattern: /^\/app$/, render: overview, owner: true },
   { pattern: /^\/app\/projects$/, render: projects, owner: true },
   { pattern: /^\/app\/projects\/([A-Za-z0-9_-]+)$/, render: projectDetail, owner: true },
+  { pattern: /^\/app\/projects\/([A-Za-z0-9_-]+)\/productions\/new$/, render: newProduction, owner: true },
   { pattern: /^\/app\/productions$/, render: productions, owner: true },
   { pattern: /^\/app\/productions\/([A-Za-z0-9_-]+)$/, render: productionDetail, owner: true },
   { pattern: /^\/app\/productions\/([A-Za-z0-9_-]+)\/review$/, render: reviewScreen, owner: true },

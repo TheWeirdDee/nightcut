@@ -12,8 +12,10 @@ import { ERROR_COPY, NightcutError, describeGatewayError, type ErrorCode } from 
 import type { ConnectorSet } from "./connectors.ts";
 import type { BlobStore } from "./media.ts";
 import { ownerApproveTake, ownerConfirmTranscript } from "./pipeline.ts";
-import { deleteProduction } from "./retention.ts";
+import { deleteProduction, deleteProject, EXPIRES_AT_SQL } from "./retention.ts";
 import { SIMULATED_MODEL } from "./simulated.ts";
+import { writeZip, ZipAbortedError, type ZipEntry } from "./zip.ts";
+import { buildPreflight, renderEta } from "./preflight.ts";
 
 /**
  * HTTP API v1 (PRD 12).
@@ -340,6 +342,7 @@ const jobDto = (db: Db, jobId: string) => {
     lease: { workerId: row.worker_id, expiresAt: row.lease_until, epoch: row.lease_epoch },
     failure: row.failure_code ? { code: row.failure_code, message: row.failure_message } : null,
     etaSeconds: row.eta_seconds,
+    renderEta: renderEta(db, jobId, state, (attempt?.progress_json ? (JSON.parse(attempt.progress_json) as { renderedFrames?: number }).renderedFrames : 0) ?? 0),
     lastEventId: lastEvent.seq,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -507,7 +510,10 @@ const buildBrief = (
 ) => {
   const { db, config } = deps;
   const version = db
-    .prepare("SELECT manifest_json, manifest_hash FROM project_versions WHERE id = ? AND project_id = ?")
+    .prepare(
+      `SELECT v.manifest_json, v.manifest_hash FROM project_versions v JOIN projects p ON p.id = v.project_id
+       WHERE v.id = ? AND v.project_id = ? AND p.deleted_at IS NULL`,
+    )
     .get(projectVersionId, projectId) as { manifest_json: string; manifest_hash: string } | undefined;
   if (!version) throw new NightcutError("NOT_FOUND", { message: "That project version does not exist." });
   const manifest = JSON.parse(version.manifest_json) as ProjectManifest;
@@ -752,6 +758,56 @@ const checksumFile = (manifestJson: string) => {
   return sha ? [{ kind: "checksums.sha256", sha256: sha, url: `/api/v1/artifacts/${sha}/content` }] : [];
 };
 
+const SAFE_FILENAME = /^[A-Za-z0-9._-]{1,120}$/;
+
+/** One ZIP with the export, captions, both reports and the checksum list (R12). */
+const sendDeliveryBundle = async (deps: ApiDeps, res: ServerResponse, deliveryId: string): Promise<void> => {
+  const row = deps.db
+    .prepare("SELECT id, final_blob_sha256, report_blob_sha256, srt_blob_sha256, vtt_blob_sha256, manifest_json, verified_at FROM deliveries WHERE id = ?")
+    .get(deliveryId) as
+    | { id: string; final_blob_sha256: string; report_blob_sha256: string; srt_blob_sha256: string | null; vtt_blob_sha256: string | null; manifest_json: string; verified_at: string }
+    | undefined;
+  if (!row) throw new NightcutError("NOT_FOUND");
+  const manifest = JSON.parse(row.manifest_json) as { output?: { name?: string }; checksums?: string };
+  const outputName = manifest.output?.name && SAFE_FILENAME.test(manifest.output.name) ? manifest.output.name : "nightcut-export.mp4";
+  const reportText = (await deps.blobs.read(row.report_blob_sha256)).toString("utf8");
+  const { renderReportHtml } = await import("./report.ts");
+
+  const entries: ZipEntry[] = [{ name: outputName, path: deps.blobs.pathFor(row.final_blob_sha256) }];
+  if (row.srt_blob_sha256) entries.push({ name: "captions.srt", path: deps.blobs.pathFor(row.srt_blob_sha256) });
+  if (row.vtt_blob_sha256) entries.push({ name: "captions.vtt", path: deps.blobs.pathFor(row.vtt_blob_sha256) });
+  entries.push({ name: "report.json", data: Buffer.from(reportText, "utf8") });
+  entries.push({ name: "report.html", data: Buffer.from(renderReportHtml(JSON.parse(reportText)), "utf8") });
+  if (manifest.checksums) entries.push({ name: "checksums.sha256", path: deps.blobs.pathFor(manifest.checksums) });
+  for (const entry of entries) {
+    if ("path" in entry && !existsSync(entry.path)) {
+      throw new NightcutError("NOT_FOUND", { message: "This file is no longer available." });
+    }
+  }
+
+  try {
+    await writeZip(res, entries, new Date(row.verified_at), (bytes) =>
+      res.writeHead(200, {
+        "content-type": "application/zip",
+        "content-length": String(bytes),
+        "content-disposition": `attachment; filename="nightcut-${row.id}.zip"`,
+        "cache-control": "private, no-store",
+        "x-content-type-options": "nosniff",
+      }),
+    );
+  } catch (error) {
+    // Before the headers the caller still gets a JSON error; after them the only
+    // honest signal is a cut connection, so a truncated ZIP is never "complete".
+    if (!res.headersSent) throw error;
+    if (!(error instanceof ZipAbortedError)) {
+      process.stderr.write(`${JSON.stringify({ ts: nowIso(), level: "error", component: "api", deliveryId, detail: error instanceof Error ? error.message : String(error) })}\n`);
+    }
+    res.destroy();
+    return;
+  }
+  res.end();
+};
+
 const requeue = (db: Db, jobId: string, phase: string): void => {
   db.prepare(
     "UPDATE jobs SET state='QUEUED', phase=?, desired_control=NULL, failure_code=NULL, failure_message=NULL, updated_at=?, row_version=row_version+1 WHERE id=?",
@@ -992,7 +1048,17 @@ export const createApi = (deps: ApiDeps) => {
             ? (db.prepare("SELECT asset_id, path, kind, sha256, bytes FROM assets WHERE project_version_id = ? ORDER BY path").all(latest.id as string) as unknown[])
             : [],
           jobs: jobs.map((job) => jobDto(db, job.id)),
+          productionCount: (db.prepare("SELECT COUNT(*) AS n FROM jobs WHERE project_id = ?").get(projectMatch[1]!) as { n: number }).n,
         });
+        return true;
+      }
+
+      if (projectMatch && method === "DELETE") {
+        const body = (await readBody(req)) as { confirm?: unknown };
+        if (body.confirm !== "DELETE") {
+          throw new NightcutError("VALIDATION", { status: 422, message: 'Deletion is permanent. Send {"confirm":"DELETE"}.' });
+        }
+        json(res, 200, await deleteProject({ ...deps, connectors: deps.getConnectors() }, projectMatch[1]!));
         return true;
       }
 
@@ -1010,6 +1076,20 @@ export const createApi = (deps: ApiDeps) => {
           versionMatch[2]!,
         );
         json(res, 200, validation);
+        return true;
+      }
+
+      const preflightMatch = /^\/api\/v1\/projects\/([A-Za-z0-9_-]+)\/preflight$/.exec(path);
+      if (preflightMatch && method === "GET") {
+        const versionId = url.searchParams.get("versionId");
+        const version = (
+          versionId
+            ? db.prepare("SELECT v.manifest_json FROM project_versions v JOIN projects p ON p.id = v.project_id WHERE v.id = ? AND v.project_id = ? AND p.deleted_at IS NULL").get(versionId, preflightMatch[1]!)
+            : db.prepare("SELECT v.manifest_json FROM project_versions v JOIN projects p ON p.id = v.project_id WHERE v.project_id = ? AND p.deleted_at IS NULL ORDER BY v.created_at DESC LIMIT 1").get(preflightMatch[1]!)
+        ) as { manifest_json: string } | undefined;
+        if (!version) throw new NightcutError("NOT_FOUND", { message: "That project version does not exist." });
+        const manifest = JSON.parse(version.manifest_json) as ProjectManifest;
+        json(res, 200, await buildPreflight({ db, config, connectors: deps.getConnectors() }, manifest));
         return true;
       }
 
@@ -1083,15 +1163,35 @@ export const createApi = (deps: ApiDeps) => {
       }
 
       if (path === "/api/v1/jobs" && method === "GET") {
-        const state = url.searchParams.get("state");
         const requested = Math.trunc(Number(url.searchParams.get("limit") ?? 25));
         const limit = Number.isFinite(requested) ? Math.min(100, Math.max(1, requested)) : 25;
+        const where: string[] = [];
+        const params: (string | number)[] = [];
+        const filter = (clause: string, value: string | null) => {
+          if (value) {
+            where.push(clause);
+            params.push(value);
+          }
+        };
+        filter("state = ?", url.searchParams.get("state"));
+        filter("project_id = ?", url.searchParams.get("projectId"));
+        filter("created_at >= ?", url.searchParams.get("since"));
+        const cursor = url.searchParams.get("cursor");
+        if (cursor) {
+          const [createdAt, id] = Buffer.from(cursor, "base64url").toString("utf8").split("|");
+          if (!createdAt || !id) throw new NightcutError("VALIDATION", { status: 422, message: "That cursor is not valid." });
+          where.push("(created_at, id) < (?, ?)");
+          params.push(createdAt, id);
+        }
         const rows = db
           .prepare(
-            `SELECT id FROM jobs ${state ? "WHERE state = ?" : ""} ORDER BY created_at DESC, id DESC LIMIT ?`,
+            `SELECT id, created_at FROM jobs ${where.length ? `WHERE ${where.join(" AND ")}` : ""} ORDER BY created_at DESC, id DESC LIMIT ?`,
           )
-          .all(...(state ? [state, limit] : [limit])) as { id: string }[];
-        json(res, 200, { jobs: rows.map((row) => jobDto(db, row.id)), nextCursor: null });
+          .all(...params, limit + 1) as { id: string; created_at: string }[];
+        const page = rows.slice(0, limit);
+        const last = page[page.length - 1];
+        const nextCursor = rows.length > limit && last ? Buffer.from(`${last.created_at}|${last.id}`, "utf8").toString("base64url") : null;
+        json(res, 200, { jobs: page.map((row) => jobDto(db, row.id)), nextCursor });
         return true;
       }
 
@@ -1339,11 +1439,12 @@ export const createApi = (deps: ApiDeps) => {
       if (path === "/api/v1/deliveries" && method === "GET") {
         const rows = db
           .prepare(
-            `SELECT d.id, d.job_id, d.verified_at, d.availability, d.manifest_json, j.project_id, p.name AS project_name
-             FROM deliveries d JOIN jobs j ON j.id = d.job_id JOIN projects p ON p.id = j.project_id
+            `SELECT d.id, d.job_id, d.verified_at, d.availability, d.manifest_json, j.project_id, p.name AS project_name,
+                    ${EXPIRES_AT_SQL} AS expires_at
+             FROM deliveries d JOIN jobs j ON j.id = d.job_id JOIN projects p ON p.id = j.project_id JOIN briefs b ON b.id = j.brief_id
              ORDER BY d.verified_at DESC`,
           )
-          .all() as { id: string; job_id: string; verified_at: string; availability: string; manifest_json: string; project_id: string; project_name: string }[];
+          .all() as { id: string; job_id: string; verified_at: string; availability: string; manifest_json: string; project_id: string; project_name: string; expires_at: string | null }[];
         json(res, 200, {
           deliveries: rows.map((row) => ({
             id: row.id,
@@ -1352,9 +1453,16 @@ export const createApi = (deps: ApiDeps) => {
             projectName: row.project_name,
             verifiedAt: row.verified_at,
             availability: row.availability,
+            expiresAt: row.expires_at,
             manifest: JSON.parse(row.manifest_json),
           })),
         });
+        return true;
+      }
+
+      const bundleMatch = /^\/api\/v1\/deliveries\/([A-Za-z0-9_-]+)\/bundle\.zip$/.exec(path);
+      if (bundleMatch && method === "GET") {
+        await sendDeliveryBundle(deps, res, bundleMatch[1]!);
         return true;
       }
 

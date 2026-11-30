@@ -2,7 +2,7 @@ SHELL := /usr/bin/env bash
 PORT ?= 8080
 BASE ?= http://127.0.0.1:$(PORT)
 
-.PHONY: help install typecheck test start worker smoke reset status
+.PHONY: help install typecheck test start worker smoke backup restore reset status
 
 help:
 	@echo "make install     install dependencies"
@@ -11,6 +11,8 @@ help:
 	@echo "make start       serve the API and UI on 127.0.0.1:$(PORT)"
 	@echo "make worker      run the durable job worker"
 	@echo "make smoke       run one real production against $(BASE)"
+	@echo "make backup DIR=<new-dir>               snapshot ./data with every blob"
+	@echo "make restore FROM=<backup> TO=<empty-dir> verified restore into a fresh data dir"
 	@echo "make reset       stop nothing; delete ./data for a clean instance"
 	@echo "make status      print job and delivery counts from ./data"
 
@@ -31,6 +33,12 @@ worker:
 
 smoke:
 	node --env-file=.env scripts/smoke.mjs --base $(BASE) --timeout 10 --fix
+
+backup:
+	node --env-file=.env apps/server/src/backup-cli.ts create $(DIR)
+
+restore:
+	node --env-file=.env apps/server/src/backup-cli.ts restore $(FROM) $(TO)
 
 reset:
 	rm -rf ./data

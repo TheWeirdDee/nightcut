@@ -7,7 +7,7 @@ import { createHash } from "node:crypto";
 import { after, before, describe, test } from "node:test";
 import { appendEvent } from "../src/db.ts";
 import { runJob } from "../src/pipeline.ts";
-import { connectorsWith, createHarness, hasFfmpeg, LINES, modelDouble, speechDouble, type Harness } from "./support.ts";
+import { connectorsWith, createHarness, hasFfmpeg, LINES, modelDouble, readZip, speechDouble, type Harness } from "./support.ts";
 import { GatewayError } from "../../../packages/gateway/src/http.ts";
 
 const opening = { text: LINES.opening };
@@ -89,6 +89,20 @@ describe("pipeline", { skip: hasFfmpeg ? false : "ffmpeg and ffprobe are not ava
     assert.deepEqual(tail.bytes, whole.subarray(whole.length - 100));
     assert.match(tail.headers.get("content-disposition")!, /\.mp4"$/);
     assert.equal((await harness.request(mp4.url, { headers: { range: `bytes=${whole.length}-` } })).status, 416);
+
+    const bundle = await harness.request(`/api/v1/deliveries/${detail.id}/bundle.zip`);
+    assert.equal(bundle.status, 200);
+    assert.equal(bundle.headers.get("content-type"), "application/zip");
+    assert.equal(Number(bundle.headers.get("content-length")), bundle.bytes.length);
+    const members = readZip(bundle.bytes);
+    assert.deepEqual([...members.keys()].slice(1), ["captions.srt", "captions.vtt", "report.json", "report.html", "checksums.sha256"]);
+    const digest = (data: Buffer) => createHash("sha256").update(data).digest("hex");
+    assert.equal(digest([...members.values()][0]!), mp4.sha256, "the bundled export is the verified export");
+    for (const kind of ["srt", "vtt", "report.json", "checksums.sha256"]) {
+      const name = kind === "srt" || kind === "vtt" ? `captions.${kind}` : kind;
+      assert.equal(digest(members.get(name)!), detail.files.find((file: any) => file.kind === kind).sha256, name);
+    }
+    assert.equal((await harness.request("/api/v1/deliveries/dlv_missing/bundle.zip")).status, 404);
 
     assert.equal((await review(jobId, { findingId: open[0].id, decision: "APPROVE_TAKE", assetId: "take_b_repair", reason: "x" })).status, 409);
 

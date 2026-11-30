@@ -17,6 +17,43 @@ export type DeletionResult = {
 const FINISHED = ["DELIVERED", "CANCELLED", "FAILED"];
 
 /**
+ * SQL for when a finished production expires: its terminal time plus the
+ * retention days frozen into its brief. A brief without a retention value never
+ * expires, so nothing is deleted on a rule the owner did not approve.
+ */
+export const EXPIRES_AT_SQL = `CASE WHEN j.terminal_at IS NULL OR json_extract(b.json, '$.creatorProfile.retentionDays') IS NULL THEN NULL
+  ELSE strftime('%Y-%m-%dT%H:%M:%fZ', j.terminal_at, '+' || CAST(json_extract(b.json, '$.creatorProfile.retentionDays') AS INTEGER) || ' days') END`;
+
+export type ExpiryResult = { expired: string[]; failed: { jobId: string; reason: string }[] };
+
+/** Deletes every finished production whose retention period has passed (R14). */
+export const expireProductions = async (
+  deps: { db: Db; config: NightcutConfig; blobs: BlobStore; connectors: ConnectorSet },
+  now: Date = new Date(),
+): Promise<ExpiryResult> => {
+  const due = deps.db
+    .prepare(
+      `SELECT j.id FROM jobs j JOIN briefs b ON b.id = j.brief_id
+       WHERE j.state IN (${FINISHED.map(() => "?").join(",")}) AND j.worker_id IS NULL
+         AND (${EXPIRES_AT_SQL}) <= ? ORDER BY j.terminal_at`,
+    )
+    .all(...FINISHED, now.toISOString()) as { id: string }[];
+  const result: ExpiryResult = { expired: [], failed: [] };
+  for (const { id } of due) {
+    try {
+      await deleteProduction(deps, id);
+      appendEvent(deps.db, { jobId: null, type: "retention.expired", payload: { jobId: id }, actor: "SYSTEM" });
+      result.expired.push(id);
+    } catch (error) {
+      result.failed.push({ jobId: id, reason: error instanceof Error ? error.message : String(error) });
+    }
+  }
+  return result;
+};
+
+export const RETENTION_SWEEP_MS = 10 * 60_000;
+
+/**
  * Permanently removes one finished production: provider transcripts, database
  * rows, working directories and every blob nothing else refers to. Usage totals
  * are kept, because the work was really done and metered.
@@ -93,4 +130,44 @@ export const deleteProduction = async (
     await rm(join(root, jobId), { recursive: true, force: true });
   }
   return { deleted: true, removedFiles: orphaned.length, unresolvedProviderTranscripts: unresolved };
+};
+
+export type ProjectDeletionResult = {
+  deleted: true;
+  productionsDeleted: number;
+  removedFiles: number;
+  unresolvedProviderTranscripts: string[];
+};
+
+/**
+ * Deletes a project and every production made from it (R13). Refused while any
+ * production is still running, so a delete never races the worker.
+ */
+export const deleteProject = async (
+  deps: { db: Db; config: NightcutConfig; blobs: BlobStore; connectors: ConnectorSet },
+  projectId: string,
+): Promise<ProjectDeletionResult> => {
+  const { db } = deps;
+  const project = db.prepare("SELECT id FROM projects WHERE id = ? AND deleted_at IS NULL").get(projectId);
+  if (!project) throw new NightcutError("NOT_FOUND");
+  const jobs = db.prepare("SELECT id, state FROM jobs WHERE project_id = ?").all(projectId) as { id: string; state: string }[];
+  const running = jobs.filter((job) => !FINISHED.includes(job.state));
+  if (running.length > 0) {
+    throw new NightcutError("CONFLICT", {
+      message: `${running.length} production(s) of this project are still active. Cancel them before deleting the project.`,
+    });
+  }
+
+  const result: ProjectDeletionResult = { deleted: true, productionsDeleted: 0, removedFiles: 0, unresolvedProviderTranscripts: [] };
+  for (const job of jobs) {
+    const removed = await deleteProduction(deps, job.id);
+    result.productionsDeleted += 1;
+    result.removedFiles += removed.removedFiles;
+    result.unresolvedProviderTranscripts.push(...removed.unresolvedProviderTranscripts);
+  }
+  immediate(db, () => {
+    db.prepare("UPDATE projects SET deleted_at = ? WHERE id = ?").run(new Date().toISOString(), projectId);
+    appendEvent(db, { jobId: null, type: "project.deleted", payload: { projectId, productions: result.productionsDeleted }, actor: "OWNER" });
+  });
+  return result;
 };

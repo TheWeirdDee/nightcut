@@ -141,3 +141,13 @@ test("speech audio over the upload cap is compressed", { skip: !hasFfmpeg }, asy
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("a zip whose receiver closes mid-stream stops instead of waiting forever", async () => {
+  const { Writable } = await import("node:stream");
+  const { writeZip, ZipAbortedError } = await import("../src/zip.ts");
+  // A receiver that never reads: the first large write fills its buffer.
+  const stalled = new Writable({ highWaterMark: 16, write: () => undefined });
+  const writing = writeZip(stalled, [{ name: "big.bin", data: Buffer.alloc(1024 * 1024) }]);
+  setTimeout(() => stalled.destroy(), 20);
+  await assert.rejects(writing, ZipAbortedError);
+});

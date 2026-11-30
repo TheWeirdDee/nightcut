@@ -373,11 +373,33 @@ CREATE INDEX IF NOT EXISTS idx_findings_job ON findings(job_id, status);
 CREATE INDEX IF NOT EXISTS idx_artifacts_job ON artifacts(job_id, kind);
 `;
 
+const SQLITE_BUSY = 5;
+const SCHEMA_ATTEMPTS = 50;
+
+/**
+ * SQLite does not call the busy handler while another connection is switching a
+ * new file to WAL, so the web and worker processes starting together on an empty
+ * data directory can see SQLITE_BUSY at once. The schema is idempotent, so retry.
+ */
+const applySchema = (db: Db): void => {
+  for (let attempt = 1; ; attempt += 1) {
+    try {
+      db.exec(SCHEMA);
+      return;
+    } catch (error) {
+      // Extended codes such as SQLITE_BUSY_RECOVERY keep the primary code in the low byte.
+      const busy = (((error as { errcode?: number }).errcode ?? 0) & 0xff) === SQLITE_BUSY;
+      if (!busy || attempt >= SCHEMA_ATTEMPTS) throw error;
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 100);
+    }
+  }
+};
+
 export const openDb = (dataDir: string): Db => {
   const file = directories(dataDir).dbFile;
   mkdirSync(dirname(file), { recursive: true });
-  const db = new DatabaseSync(file);
-  db.exec(SCHEMA);
+  const db = new DatabaseSync(file, { timeout: 5000 });
+  applySchema(db);
   db.prepare(
     "INSERT OR IGNORE INTO schema_migrations (version, checksum, applied_at) VALUES (?, ?, ?)",
   ).run(1, sha256(SCHEMA).slice(0, 16), nowIso());
