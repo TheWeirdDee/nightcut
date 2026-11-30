@@ -294,33 +294,44 @@ const shell = (activeHref, title, content) => {
   return el("div", { class: "shell" }, sidebar, el("main", { class: "main", id: "main" }, topbar, banner, content));
 };
 
-const publicLayout = (content) =>
+const REPOSITORY_URL = "https://github.com/TheWeirdDee/nightcut";
+
+const publicLayout = (content, { landingPage = false } = {}) =>
   el(
     "main",
-    { class: "public", id: "main" },
+    { class: landingPage ? "public lp-page" : "public", id: "main" },
     el(
       "nav",
-      { class: "public-nav" },
+      { class: "public-nav", "aria-label": "Main" },
       el("a", { class: "brand", href: "/" }, el("span", { class: "brand-mark", "aria-hidden": "true" }), "Nightcut"),
       el(
         "div",
         { class: "links" },
         el("a", { href: "/#how" }, "How it works"),
-        el("a", { href: "/demo" }, "Sample scenarios"),
-        el("a", { href: "/docs" }, "Documentation"),
-        el("a", { href: "/status" }, "Status"),
-        el("a", { class: "button primary", href: "/app" }, "Open production workspace"),
+        el("a", { href: "/#checks" }, "What it checks"),
+        el("a", { href: "/demo" }, "Sample runs"),
+        el("a", { href: "/docs" }, "Docs"),
+        el("a", { class: "button primary", href: "/app" }, "Open the workspace"),
       ),
     ),
-    state.session?.providerMode === "simulated" ? simulatedBanner("This deployment runs in simulated provider mode") : null,
+    state.session?.providerMode === "simulated"
+      ? el(
+          "p",
+          { class: "public-notice" },
+          el("strong", { text: "Demo mode. " }),
+          "Speech and model checks are simulated on this deployment. Rendering, media checks and delivery are real.",
+        )
+      : null,
     content,
     el(
       "footer",
       { class: "footer" },
-      el("span", { text: "Nightcut. Personal video production agent on Fly.io Sprites." }),
+      el("span", { class: "footer-note", text: "Nightcut renders, checks and delivers your Remotion videos on your own Fly.io Sprite." }),
       el("a", { href: "/docs" }, "Docs"),
-      el("a", { href: "/privacy" }, "Privacy"),
+      el("a", { href: "/demo" }, "Sample runs"),
       el("a", { href: "/status" }, "Status"),
+      el("a", { href: "/privacy" }, "Privacy"),
+      el("a", { href: REPOSITORY_URL, rel: "noopener" }, "Source code"),
     ),
   );
 
@@ -339,148 +350,170 @@ const empty = (title, body) => el("div", { class: "empty" }, el("h3", { text: ti
 
 // ------------------------------------------------------------------- landing
 
+const NIGHT_LOG = [
+  ["23:04", "You approve the brief and close your laptop.", ""],
+  ["23:31", "Scenes 1 to 3 are rendered, checked and saved.", ""],
+  ["01:12", "The render process crashes in scene 4. Scenes 1 to 3 are kept.", "is-crash"],
+  ["01:13", "A fresh worker picks up at scene 4. Nothing finished is redone.", ""],
+  ["03:40", "Scene 6 has the wrong voice take. Nightcut swaps in the take you approved.", "is-fix"],
+  ["06:41", "The export passes every check. Your MP4, captions and report are ready.", "is-done"],
+];
+
+const nightTimeline = () =>
+  el(
+    "figure",
+    { class: "night", "aria-labelledby": "night-title" },
+    el("div", { class: "night-head" }, el("h3", { id: "night-title", text: "One night with Nightcut" }), el("span", { text: "8 scenes, 11 minutes" })),
+    el(
+      "div",
+      { class: "night-track", role: "img", "aria-label": "Eight scenes rendered in order. A crash during scene 4 and a re-render of scene 6." },
+      Array.from({ length: 8 }, (_, index) => el("span", { class: index === 5 ? "clip redo" : "clip" })),
+      el("span", { class: "crash" }),
+    ),
+    el("div", { class: "night-scale", "aria-hidden": "true" }, el("span", { text: "23:00" }), el("span", { text: "02:00" }), el("span", { text: "05:00" }), el("span", { text: "07:00" })),
+    el(
+      "ol",
+      { class: "night-log" },
+      NIGHT_LOG.map(([time, text, tone]) => el("li", {}, el("time", { text: time }), el("span", { class: tone, text }))),
+    ),
+  );
+
 const landing = async () => {
   const content = el(
     "div",
-    {},
+    { class: "lp" },
     el(
       "section",
-      { class: "hero" },
+      { class: "lp-hero" },
       el(
         "div",
         {},
-        el("p", { class: "badge accent", text: "Personal video production agent" }),
-        el("h1", { text: "Hand over your video project. Come back to the finished export." }),
-        el(
-          "p",
-          {
-            text:
-              "Nightcut runs on its own Fly.io Sprite. It preserves completed scenes, recovers interrupted renders, checks spoken narration against your approved script and delivers your MP4 and captions.",
-          },
-        ),
-        el(
-          "div",
-          { class: "cta" },
-          el("a", { class: "button primary", href: "/app" }, "Open production workspace"),
-          el("a", { class: "button", href: "/demo" }, "See the sample scenarios"),
-          el("a", { class: "button ghost", href: "/docs" }, "Read the setup docs"),
-        ),
-        el("p", { class: "small muted", style: "margin-top:18px", text: "For structured Remotion projects. Creative decisions stay with you." }),
-      ),
-      el(
-        "div",
-        { class: "hero-frame", "aria-hidden": "true" },
-        el("div", { class: "bar" }, el("i"), el("i"), el("i")),
-        el(
-          "div",
-          { class: "shot" },
-          el("span", { class: "kicker", text: "Scene 02 / Narration check" }),
-          el("span", { class: "line", text: "Every spoken line is checked against your approved script." }),
-          el("span", { class: "sub", text: "1280 × 720 · 30 fps · H.264 · AAC 48 kHz" }),
-        ),
-        el("div", { class: "strip" }, el("span", { class: "on" }), el("span", { class: "on" }), el("span"), el("span")),
-      ),
-    ),
-    el(
-      "section",
-      { class: "section" },
-      el("h2", { text: "A render can finish late, fail halfway, or finish with the wrong take." }),
-      el(
-        "p",
-        {
-          class: "lead",
+        el("h1", { text: "Render overnight. Wake up to a video that's been checked." }),
+        el("p", {
+          class: "lp-intro",
           text:
-            "Nightcut treats those as production states, not surprises. Completed scenes keep their hashes, interrupted attempts are retried, and spoken narration is transcribed from the delivered audio and compared with the script you approved.",
-        },
+            "Nightcut is a video agent that runs on your own Fly.io Sprite. Give it a Remotion project and the script you approved. It renders every scene, recovers when a render crashes, catches narration that doesn't match your script, and hands you the MP4, captions and a report.",
+        }),
+        el(
+          "div",
+          { class: "lp-actions" },
+          el("a", { class: "button primary", href: "/app" }, "Open the workspace"),
+          el("a", { class: "button", href: "#how" }, "See how it works"),
+        ),
+        el("p", { class: "lp-fit", text: "Made for creators who build videos in Remotion with recorded narration." }),
       ),
+      el("div", {}, nightTimeline(), el("p", { class: "night-note", text: "An illustration of a typical night. The sample runs below are real." })),
+    ),
+    el(
+      "section",
+      { "aria-labelledby": "problem-title" },
+      el("h2", { id: "problem-title", text: "Long renders go wrong when nobody is watching." }),
+      el("p", { class: "lp-intro", text: "You start the render, walk away, and the morning decides whether you lost the night. Nightcut is built for the three ways that usually goes wrong." }),
       el(
         "div",
-        { class: "steps" },
-        el(
-          "div",
-          { class: "step" },
-          el("span", { class: "num", text: "Step 01" }),
-          el("h3", { text: "Hand off" }),
-          el("p", { text: "Register a reviewed Remotion project, approve the manifest, the takes and the output profile." }),
-        ),
-        el(
-          "div",
-          { class: "step" },
-          el("span", { class: "num", text: "Step 02" }),
-          el("h3", { text: "Render" }),
-          el("p", { text: "A managed worker renders bounded scene ranges on the Sprite, commits each one, and survives restarts." }),
-        ),
-        el(
-          "div",
-          { class: "step" },
-          el("span", { class: "num", text: "Step 03" }),
-          el("h3", { text: "Verify and deliver" }),
-          el("p", { text: "FFprobe and a full decode, a transcript check per scene, then the MP4, captions and a report." }),
-        ),
+        { class: "lp-problems" },
+        el("div", {}, el("p", { class: "bad", text: "The render crashes at scene 7 of 12." }), el("p", { class: "good", text: "Every finished scene is saved on its own. A new worker continues from scene 7, not from the start." })),
+        el("div", {}, el("p", { class: "bad", text: "The video plays, but the voiceover is the wrong take." }), el("p", { class: "good", text: "Nightcut compares what each scene actually says with your approved script, word by word." })),
+        el("div", {}, el("p", { class: "bad", text: "You find out in the morning and start over." }), el("p", { class: "good", text: "Nightcut fixes what you allowed it to fix, re-renders only that scene, and asks you about anything else." })),
       ),
     ),
     el(
       "section",
-      { class: "section", id: "how" },
-      el("h2", { text: "Recovery is a trace you can read" }),
+      { id: "how", "aria-labelledby": "how-title" },
+      el("h2", { id: "how-title", text: "How it works" }),
       el(
-        "p",
-        {
-          class: "lead",
-          text:
-            "Each production keeps a durable event log: scene committed, attempt interrupted, decision validated, artifact invalidated, delivery ready. If the worker dies, the next one reclaims the lease and renders only what is missing.",
-        },
-      ),
-      el(
-        "p",
-        {},
-        el("a", { href: "/app/productions" }, "Open a production to read its real event trace"),
-        " or ",
-        el("a", { href: "/docs" }, "read how state and leases work"),
-        ".",
+        "ol",
+        { class: "lp-steps" },
+        el("li", {}, el("h3", { text: "Hand it the project" }), el("p", { text: "Pick a Remotion project, the script you approved and the voice takes you're happy with. Set a render budget and start." })),
+        el("li", {}, el("h3", { text: "It renders scene by scene" }), el("p", { text: "Each scene is rendered and saved separately on your Sprite. Close the tab. A crash costs one scene, not the night." })),
+        el("li", {}, el("h3", { text: "It checks picture and sound" }), el("p", { text: "Every frame is counted and decoded. Every spoken line is turned into text and compared with your script." })),
+        el("li", {}, el("h3", { text: "You download the result" }), el("p", { text: "The MP4, SRT and VTT captions and a report of every check, as separate files or one ZIP." })),
       ),
     ),
     el(
       "section",
-      { class: "section" },
-      el("h2", { text: "Supported projects and limits" }),
+      { id: "checks", "aria-labelledby": "checks-title" },
+      el("h2", { id: "checks-title", text: "It checks the work and stays inside your rules." }),
       el(
         "div",
-        { class: "grid cols-2" },
-        panel(
-          "Manifest v1",
+        { class: "lp-rules" },
+        el(
+          "div",
+          {},
+          el("h3", { text: "What Nightcut checks" }),
           el(
             "ul",
-            { class: "small muted" },
-            el("li", { text: "1 to 100 scenes and up to 200 declared assets." }),
-            el("li", { text: "1280×720, 1920×1080, and matching portrait sizes." }),
-            el("li", { text: "24, 25, 30 or 60 fps, English narration." }),
-            el("li", { text: "Every frame covered exactly once; no gaps or overlaps." }),
-            el("li", { text: "Approved takes only. The adapter resolves IDs the manifest already declared." }),
+            {},
+            el("li", { text: "Every frame you planned is in the export, with none missing or doubled." }),
+            el("li", { text: "The whole file decodes cleanly, picture and audio." }),
+            el("li", { text: "Each scene's narration matches the approved line." }),
+            el("li", { text: "Captions come from the audio of the final file." }),
+            el("li", { text: "Silence and loudness are flagged for you to look at." }),
           ),
         ),
-        panel(
-          "What Nightcut will not do",
+        el(
+          "div",
+          {},
+          el("h3", { text: "What it will never do" }),
           el(
             "ul",
-            { class: "small muted" },
-            el("li", { text: "It will not invent narration, assets or display text." }),
-            el("li", { text: "It will not rewrite your approved script to make a failing take pass." }),
-            el("li", { text: "It will not run arbitrary commands from the model." }),
-            el("li", { text: "It will not claim a check passed without running it." }),
+            {},
+            el("li", { text: "Use a voice take you didn't approve." }),
+            el("li", { text: "Write new narration or change your script to make a check pass." }),
+            el("li", { text: "Run commands an AI model suggests. Fixes come from a short, fixed list." }),
+            el("li", { text: "Go past the render budget you set." }),
+            el("li", { text: "Call a check passed when it didn't run." }),
           ),
         ),
       ),
     ),
     el(
       "section",
-      { class: "section" },
-      el("h2", { text: "Start with the sample production" }),
-      el("p", { class: "lead", text: "The workspace ships with a three-scene sample whose second take deliberately disagrees with its approved line, so the narration check has something real to catch." }),
-      el("a", { class: "button primary", href: "/app" }, "Open production workspace"),
+      { "aria-labelledby": "shots-title" },
+      el("h2", { id: "shots-title", text: "What you see in the workspace" }),
+      el(
+        "div",
+        { class: "lp-shots" },
+        el(
+          "figure",
+          {},
+          el("img", { src: "/img/review-wrong-take.webp", width: "1400", height: "549", loading: "lazy", alt: "Review screen. The approved line and what the take actually said, side by side, with the approved replacement take selected." }),
+          el("figcaption", {}, el("h3", { text: "A wrong take stops the line" }), el("p", { text: "Scene 2 said something other than the approved script. Nightcut shows both lines and offers only the takes you approved." })),
+        ),
+        el(
+          "figure",
+          {},
+          el("img", { src: "/img/delivery-ready.webp", width: "1400", height: "669", loading: "lazy", alt: "Delivery screen with the video player, captions, file details and download buttons." }),
+          el("figcaption", {}, el("h3", { text: "Then the finished export" }), el("p", { text: "After the swap only scene 2 was rendered again. The export passed its checks and is ready to play or download." })),
+        ),
+      ),
+      el("p", { class: "lp-shots-note", text: "Screens from the bundled sample project, recorded in demo mode." }),
+    ),
+    el(
+      "section",
+      { "aria-labelledby": "stack-title" },
+      el("h2", { id: "stack-title", text: "Runs on your own Sprite" }),
+      el("p", { class: "lp-intro", text: "Nightcut lives on a Fly.io Sprite you control, so it keeps working after you close the browser." }),
+      el(
+        "div",
+        { class: "lp-stack" },
+        el("div", {}, el("h3", { text: "Fly.io Sprites" }), el("p", { text: "Hosts the app and the worker, keeps the machine awake while a job runs and restarts the worker if it stops." })),
+        el("div", {}, el("h3", { text: "Remotion" }), el("p", { text: "Renders your composition one scene range at a time." })),
+        el("div", {}, el("h3", { text: "AssemblyAI" }), el("p", { text: "Turns each scene's rendered audio into text to check against the script." })),
+        el("div", {}, el("h3", { text: "Ollama" }), el("p", { text: "Chooses a fix from your approved options when a scene fails." })),
+        el("div", {}, el("h3", { text: "FFmpeg" }), el("p", { text: "Joins the scenes into one export and inspects every frame." })),
+      ),
+      el("p", { class: "lp-limits", text: "Nightcut handles the overnight work. The creative calls stay with you: it won't write narration, edit your script or choose a take you didn't approve." }),
+    ),
+    el(
+      "section",
+      { class: "lp-final", "aria-labelledby": "final-title" },
+      el("h2", { id: "final-title", text: "Hand off tonight's render." }),
+      el("p", { class: "lp-intro", text: "Open the workspace, start the bundled sample and watch Nightcut catch a wrong take and fix it." }),
+      el("div", { class: "lp-actions" }, el("a", { class: "button primary", href: "/app" }, "Open the workspace"), el("a", { class: "button", href: "/docs" }, "Read the setup guide")),
     ),
   );
-  return publicLayout(content);
+  return publicLayout(content, { landingPage: true });
 };
 
 // -------------------------------------------------------------------- sign in
@@ -1587,7 +1620,7 @@ const reviewScreen = async (id) => {
         el("dl", { class: "kv" }, el("dt", { text: "Finding" }), el("dd", { text: `${finding.code} (${finding.severity})` }), el("dt", { text: "Scene" }), el("dd", { text: finding.scene_key ? `${finding.scene_label} · ${finding.scene_key}` : "whole export" }), el("dt", { text: "Confidence" }), el("dd", { text: finding.confidence ? Number(finding.confidence).toFixed(3) : "not reported" }), el("dt", { text: "Transcript" }), el("dd", { class: "mono-line", text: finding.evidence?.transcriptId ?? "not stored" })),
         el("div", { class: "divider" }),
         finding.expected ? el("p", { class: "small muted", text: "Expected, from the approved brief" }) : null,
-        finding.expected ? el("p", { class: "mono-line", style: "color:var(--text)", text: finding.expected }) : null,
+        finding.expected ? el("p", { class: "script-line", text: finding.expected }) : null,
         el("p", {
           class: "small muted",
           text: !finding.expected
@@ -1596,7 +1629,7 @@ const reviewScreen = async (id) => {
               ? "Simulated transcript of this take (no speech recognition ran)"
               : "Heard, from the rendered audio",
         }),
-        el("p", { class: "mono-line", style: "color:var(--text)", text: finding.observed ?? "" }),
+        el("p", { class: "script-line", text: finding.observed ?? "" }),
         finding.evidence?.diff ? el("p", { class: "diff", text: finding.evidence.diff }) : null,
       ),
       panel(
@@ -1741,7 +1774,9 @@ const deliveryDetail = async (id) => {
       el("a", { class: "button", href: "/app/deliveries" }, "All deliveries"),
       el("a", { class: "button", href: `/app/productions/${data.jobId}` }, "Production"),
     ]),
-    report.providerMode === "simulated" ? simulatedBanner("This delivery was made in simulated provider mode") : null,
+    report.providerMode === "simulated" && state.session?.providerMode !== "simulated"
+      ? simulatedBanner("This delivery was made in simulated provider mode")
+      : null,
     el(
       "div",
       { class: "grid cols-2" },
@@ -2096,10 +2131,10 @@ const docs = async () => {
       el(
         "pre",
         { class: "log" },
-        el("div", { text: "make install      # install locked dependencies, including the renderer" }),
-        el("div", { text: "make start        # serve the API and UI (set the owner login and password in .env first)" }),
-        el("div", { text: "make worker       # run the durable job worker" }),
-        el("div", { text: "make smoke        # register the sample project and run one real production" }),
+        el("div", { text: "npm ci            # install locked dependencies, including the renderer" }),
+        el("div", { text: "npm start         # serve the API and UI (set the owner login and password in .env first)" }),
+        el("div", { text: "npm run worker    # run the durable job worker" }),
+        el("div", { text: "npm run smoke     # register the sample project and run one real production" }),
       ),
       el("p", { class: "small muted", text: "Owner credentials are created once with a password of at least 12 characters. There is no public registration." }),
       el("h2", { style: "margin-top:26px", text: "How a production runs" }),
@@ -2137,6 +2172,12 @@ const docs = async () => {
   return publicLayout(content);
 };
 
+const SAMPLE_RUNS = [
+  ["Clean delivery", "Three scenes render, every line matches the approved script, and the MP4 arrives with captions and a report."],
+  ["Crash in the middle", "The worker is stopped halfway through a scene. A new worker takes over and keeps every scene that was already finished."],
+  ["Wrong voice take", "One scene uses a take that says the wrong line. The check catches it, and only that scene is rendered again with the approved take."],
+];
+
 const demoPage = async () => {
   const content = el(
     "div",
@@ -2144,17 +2185,15 @@ const demoPage = async () => {
     el(
       "section",
       { class: "section", style: "border-top:none;padding-top:24px" },
-      el("h1", { text: "Sample scenarios" }),
-      el("p", { class: "lead", text: "Nightcut is deployed in owner mode on one Sprite. The public demo workload is a separate deployment with its own quota and its own fixtures; that second Sprite is not provisioned on this account." }),
-      el("div", { class: "alert info" }, el("strong", { text: "Scope notice" }), el("p", { text: "Nothing on this page starts a job or shows a simulated run. Public visitors cannot submit code, media or prompts." })),
+      el("h1", { text: "Sample runs" }),
+      el("p", { class: "lead", text: "Nightcut ships with a three-scene sample project. Sign in to the workspace and start it to see each of these runs for yourself." }),
       el(
         "div",
-        { class: "grid cols-3", style: "margin-top:16px" },
-        el("div", { class: "step" }, el("span", { class: "num", text: "Scenario 01" }), el("h3", { text: "Normal delivery" }), el("p", { text: "Three scenes render, narration matches the approved script, and the export is delivered with captions and a report." })),
-        el("div", { class: "step" }, el("span", { class: "num", text: "Scenario 02" }), el("h3", { text: "Interrupted render" }), el("p", { text: "The worker is killed mid-scene, the lease expires, and the replacement worker reuses every committed chunk." })),
-        el("div", { class: "step" }, el("span", { class: "num", text: "Scenario 03" }), el("h3", { text: "Wrong take repair" }), el("p", { text: "The rendered take says the wrong line, the check fails, and an approved replacement is applied to that scene only." })),
+        { class: "grid cols-3", style: "margin-top:20px" },
+        SAMPLE_RUNS.map(([title, body]) => panel(title, el("p", { class: "small muted", text: body }))),
       ),
-      el("p", { style: "margin-top:18px" }, el("a", { class: "button primary", href: "/app/deliveries" }, "Open the delivery list"), " ", el("a", { class: "button", href: "/docs" }, "Read the documentation")),
+      el("p", { class: "small muted", style: "margin-top:14px", text: "Only the owner can start a run. Visitors can't upload code, media or prompts." }),
+      el("div", { class: "row", style: "margin-top:18px" }, el("a", { class: "button primary", href: "/app" }, "Open the workspace"), el("a", { class: "button", href: "/docs" }, "Read the setup guide")),
     ),
   );
   return publicLayout(content);
